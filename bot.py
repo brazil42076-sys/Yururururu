@@ -141,11 +141,18 @@ def init_db():
         CREATE TABLE IF NOT EXISTS sessions (
             id INTEGER PRIMARY KEY CHECK (id=1),
             username TEXT,
+            password TEXT,
             token TEXT,
             token_expiry TEXT,
             login_time TEXT
         )
     """)
+
+    # Add password column if missing (migration for existing DBs)
+    cur.execute("PRAGMA table_info(sessions)")
+    session_cols = [row[1] for row in cur.fetchall()]
+    if 'password' not in session_cols:
+        cur.execute("ALTER TABLE sessions ADD COLUMN password TEXT DEFAULT NULL")
 
     cur.execute("INSERT OR IGNORE INTO stats (id,last_reset) VALUES (1,date('now'))")
     cur.execute("INSERT OR IGNORE INTO settings (id) VALUES (1)")
@@ -225,28 +232,69 @@ def update_setting(key, value):
 
 def get_session():
     con = sqlite3.connect('wingo_bot.db')
-    row = con.execute("SELECT username, token, token_expiry FROM sessions WHERE id=1").fetchone()
+    row = con.execute("SELECT username, password, token, token_expiry FROM sessions WHERE id=1").fetchone()
     con.close()
     if row:
-        return {"username": row[0], "token": row[1], "token_expiry": row[2]}
+        return {"username": row[0], "password": row[1], "token": row[2], "token_expiry": row[3]}
     return None
 
-def save_session(username, token, token_expiry):
+def save_session(username, token, token_expiry, password=None):
     con = sqlite3.connect('wingo_bot.db')
-    con.execute(
-        "UPDATE sessions SET username=?, token=?, token_expiry=?, login_time=? WHERE id=1",
-        (username, token, token_expiry, datetime.now().isoformat())
-    )
+    if password is not None:
+        con.execute(
+            "UPDATE sessions SET username=?, password=?, token=?, token_expiry=?, login_time=? WHERE id=1",
+            (username, password, token, token_expiry, datetime.now().isoformat())
+        )
+    else:
+        con.execute(
+            "UPDATE sessions SET username=?, token=?, token_expiry=?, login_time=? WHERE id=1",
+            (username, token, token_expiry, datetime.now().isoformat())
+        )
     con.commit()
     con.close()
 
 def clear_session():
     con = sqlite3.connect('wingo_bot.db')
     con.execute(
-        "UPDATE sessions SET username=NULL, token=NULL, token_expiry=NULL, login_time=NULL WHERE id=1"
+        "UPDATE sessions SET username=NULL, password=NULL, token=NULL, token_expiry=NULL, login_time=NULL WHERE id=1"
     )
     con.commit()
     con.close()
+
+def auto_refresh_token():
+    """
+    Re-login using stored credentials if the token is expired or invalid.
+    Returns the fresh token string, or None if re-login fails.
+    """
+    session = get_session()
+    if not session or not session.get('username') or not session.get('password'):
+        logging.warning("auto_refresh_token: no stored credentials — cannot auto re-login")
+        return None
+
+    # Check if token is still valid (with 5 min buffer)
+    expiry = session.get('token_expiry')
+    if expiry:
+        try:
+            expiry_dt = datetime.fromisoformat(expiry)
+            if datetime.now() < expiry_dt - timedelta(minutes=5):
+                return session['token']   # still valid
+        except Exception:
+            pass
+
+    logging.info("auto_refresh_token: token expired, re-logging in...")
+    _notify_admin("🔄 Token expired — auto re-logging in...")
+
+    new_token = login(session['username'], session['password'])
+    if new_token:
+        new_expiry = (datetime.now() + timedelta(hours=2)).isoformat()
+        save_session(session['username'], new_token, new_expiry)
+        logging.info("auto_refresh_token: re-login successful")
+        _notify_admin("✅ Auto re-login successful — resuming bets.")
+        return new_token
+    else:
+        logging.error("auto_refresh_token: re-login FAILED")
+        _notify_admin("❌ Auto re-login FAILED — please login again manually.")
+        return None
 
 def get_bet_history(limit=20):
     con = sqlite3.connect('wingo_bot.db')
@@ -589,13 +637,16 @@ def do_auto_bet(period_hint, color):
     Place a bet for the given color respecting martingale.
     period_hint = period from channel message (used as fallback).
     Fetches live period from GetGameIssue; checks Lottery balance first.
+    Auto-refreshes token on expiry or 401.
     """
-    session = get_session()
-    if not session or not session['token']:
-        _notify_admin("⚠️ Auto-bet skipped — not logged in.")
-        return
-
-    token = session['token']
+    # ── Token: auto-refresh if expired ─────────────────────────────────────
+    token = auto_refresh_token()
+    if not token:
+        session = get_session()
+        if not session or not session['token']:
+            _notify_admin("⚠️ Auto-bet skipped — not logged in.")
+            return
+        token = session['token']   # fallback to stored token if no password saved yet
 
     # ── Balance guard ──────────────────────────────────────────────────────
     base_amount   = get_setting('bet_amount')
@@ -624,6 +675,24 @@ def do_auto_bet(period_hint, color):
     period = live_period or period_hint
 
     resp = place_bet(token, period, color, amount)
+
+    # ── On 401: token rejected by server — force re-login and retry once ───
+    if resp and (resp.get('msg', '') == 'HTTP 401' or resp.get('code') == 401):
+        logging.warning("do_auto_bet: got 401, forcing token refresh...")
+        session = get_session()
+        if session and session.get('username') and session.get('password'):
+            new_token = login(session['username'], session['password'])
+            if new_token:
+                new_expiry = (datetime.now() + timedelta(hours=2)).isoformat()
+                save_session(session['username'], new_token, new_expiry)
+                token = new_token
+                resp = place_bet(token, period, color, amount)
+            else:
+                _notify_admin("❌ Token refresh failed after 401 — please re-login manually.")
+                return
+        else:
+            _notify_admin("❌ Got 401 but no stored credentials for auto re-login. Please re-login.")
+            return
 
     # Retry once if round-start transition (msgCode 405)
     if resp and resp.get('msgCode') == 405:
@@ -1388,7 +1457,7 @@ def process_login(message):
         token = login(username, password)
         if token:
             token_expiry = (datetime.now() + timedelta(hours=2)).isoformat()
-            save_session(username, token, token_expiry)
+            save_session(username, token, token_expiry, password=password)
             bal = get_balance(token)
             if bal:
                 update_balance(bal['total'])

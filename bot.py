@@ -144,15 +144,18 @@ def init_db():
             password TEXT,
             token TEXT,
             token_expiry TEXT,
+            lottery_token TEXT,
             login_time TEXT
         )
     """)
 
-    # Add password column if missing (migration for existing DBs)
+    # Add missing columns for existing DBs
     cur.execute("PRAGMA table_info(sessions)")
     session_cols = [row[1] for row in cur.fetchall()]
     if 'password' not in session_cols:
         cur.execute("ALTER TABLE sessions ADD COLUMN password TEXT DEFAULT NULL")
+    if 'lottery_token' not in session_cols:
+        cur.execute("ALTER TABLE sessions ADD COLUMN lottery_token TEXT DEFAULT NULL")
 
     cur.execute("INSERT OR IGNORE INTO stats (id,last_reset) VALUES (1,date('now'))")
     cur.execute("INSERT OR IGNORE INTO settings (id) VALUES (1)")
@@ -232,69 +235,66 @@ def update_setting(key, value):
 
 def get_session():
     con = sqlite3.connect('wingo_bot.db')
-    row = con.execute("SELECT username, password, token, token_expiry FROM sessions WHERE id=1").fetchone()
+    row = con.execute("SELECT username, password, token, token_expiry, lottery_token FROM sessions WHERE id=1").fetchone()
     con.close()
     if row:
-        return {"username": row[0], "password": row[1], "token": row[2], "token_expiry": row[3]}
+        return {"username": row[0], "password": row[1], "token": row[2], "token_expiry": row[3], "lottery_token": row[4]}
     return None
 
-def save_session(username, token, token_expiry, password=None):
+def save_session(username, token, token_expiry, password=None, lottery_token=None):
     con = sqlite3.connect('wingo_bot.db')
-    if password is not None:
-        con.execute(
-            "UPDATE sessions SET username=?, password=?, token=?, token_expiry=?, login_time=? WHERE id=1",
-            (username, password, token, token_expiry, datetime.now().isoformat())
-        )
-    else:
-        con.execute(
-            "UPDATE sessions SET username=?, token=?, token_expiry=?, login_time=? WHERE id=1",
-            (username, token, token_expiry, datetime.now().isoformat())
-        )
+    con.execute(
+        "UPDATE sessions SET username=?, password=?, token=?, token_expiry=?, lottery_token=?, login_time=? WHERE id=1",
+        (username, password, token, token_expiry, lottery_token, datetime.now().isoformat())
+    )
     con.commit()
     con.close()
 
 def clear_session():
     con = sqlite3.connect('wingo_bot.db')
     con.execute(
-        "UPDATE sessions SET username=NULL, password=NULL, token=NULL, token_expiry=NULL, login_time=NULL WHERE id=1"
+        "UPDATE sessions SET username=NULL, password=NULL, token=NULL, token_expiry=NULL, lottery_token=NULL, login_time=NULL WHERE id=1"
     )
     con.commit()
     con.close()
 
 def auto_refresh_token():
     """
-    Re-login using stored credentials if the token is expired or invalid.
-    Returns the fresh token string, or None if re-login fails.
+    Re-login if the main token is expired. Returns (main_token, lottery_token) tuple.
+    lottery_token is what ar-lottery01.com needs for betting.
     """
     session = get_session()
     if not session or not session.get('username') or not session.get('password'):
-        logging.warning("auto_refresh_token: no stored credentials — cannot auto re-login")
-        return None
+        logging.warning("auto_refresh_token: no stored credentials")
+        if session:
+            return session.get('token'), session.get('lottery_token')
+        return None, None
 
-    # Check if token is still valid (with 5 min buffer)
+    # Check if main token is still valid (with 5 min buffer)
     expiry = session.get('token_expiry')
     if expiry:
         try:
             expiry_dt = datetime.fromisoformat(expiry)
             if datetime.now() < expiry_dt - timedelta(minutes=5):
-                return session['token']   # still valid
+                return session['token'], session.get('lottery_token')
         except Exception:
             pass
 
     logging.info("auto_refresh_token: token expired, re-logging in...")
     _notify_admin("🔄 Token expired — auto re-logging in...")
 
-    new_token = login(session['username'], session['password'])
-    if new_token:
+    new_main, new_lottery = login(session['username'], session['password'])
+    if new_main:
         new_expiry = (datetime.now() + timedelta(hours=2)).isoformat()
-        save_session(session['username'], new_token, new_expiry)
+        save_session(session['username'], new_main, new_expiry,
+                     password=session['password'], lottery_token=new_lottery)
         logging.info("auto_refresh_token: re-login successful")
         _notify_admin("✅ Auto re-login successful — resuming bets.")
-        return new_token
+        return new_main, new_lottery
     else:
         logging.error("auto_refresh_token: re-login FAILED")
         _notify_admin("❌ Auto re-login FAILED — please login again manually.")
-        return None
+        return None, None
 
 def get_bet_history(limit=20):
     con = sqlite3.connect('wingo_bot.db')
@@ -394,26 +394,30 @@ def login(username, password):
         )
         if resp.status_code == 200:
             data = resp.json()
-            logging.info(f"LOGIN response keys: {list(data.keys())}")
             inner = data.get('data') or {}
-            if isinstance(inner, dict):
-                logging.info(f"LOGIN data keys: {list(inner.keys())}")
-                logging.info(f"LOGIN data (partial): { {k: str(v)[:60] for k,v in inner.items()} }")
-            token = (
+            # Main platform token (for dkwinapi.com endpoints)
+            main_token = (
                 data.get('token')
                 or data.get('accessToken')
                 or inner.get('token')
                 or inner.get('accessToken')
-                or inner.get('arToken')
-                or inner.get('gameToken')
             )
-            logging.info(f"LOGIN extracted token (first 30): {str(token)[:30] if token else 'NONE'}")
-            return token
+            # Lottery token — embedded in lotteryLoginUrl as ?Token=<jwt>
+            lottery_token = None
+            lottery_url = inner.get('lotteryLoginUrl', '')
+            if lottery_url and 'Token=' in lottery_url:
+                try:
+                    lottery_token = lottery_url.split('Token=', 1)[1].split('&')[0]
+                except Exception:
+                    pass
+            logging.info(f"LOGIN main_token: {str(main_token)[:30] if main_token else 'NONE'}")
+            logging.info(f"LOGIN lottery_token: {str(lottery_token)[:30] if lottery_token else 'NONE'}")
+            return main_token, lottery_token
         logging.error(f"LOGIN failed HTTP {resp.status_code}: {resp.text[:300]}")
-        return None
+        return None, None
     except Exception as e:
         logging.error(f"LOGIN exception: {e}")
-        return None
+        return None, None
 
 # ============================================================
 # API FUNCTIONS  (balance / bet / result / history)
@@ -650,18 +654,17 @@ def _notify_admin(text):
 def do_auto_bet(period_hint, color):
     """
     Place a bet for the given color respecting martingale.
-    period_hint = period from channel message (used as fallback).
-    Fetches live period from GetGameIssue; checks Lottery balance first.
-    Auto-refreshes token on expiry or 401.
+    Uses main token (dkwinapi.com) for balance/period checks.
+    Uses lottery_token (ar-lottery01.com) for the actual bet.
     """
-    # ── Token: auto-refresh if expired ─────────────────────────────────────
-    token = auto_refresh_token()
-    if not token:
-        session = get_session()
-        if not session or not session['token']:
-            _notify_admin("⚠️ Auto-bet skipped — not logged in.")
-            return
-        token = session['token']   # fallback to stored token if no password saved yet
+    # ── Tokens: auto-refresh if expired ────────────────────────────────────
+    main_token, lottery_token = auto_refresh_token()
+    if not main_token:
+        _notify_admin("⚠️ Auto-bet skipped — not logged in.")
+        return
+    if not lottery_token:
+        _notify_admin("⚠️ Auto-bet skipped — no lottery token. Please re-login.")
+        return
 
     # ── Balance guard ──────────────────────────────────────────────────────
     base_amount   = get_setting('bet_amount')
@@ -669,7 +672,7 @@ def do_auto_bet(period_hint, color):
     step          = get_setting('martingale_step') or 1
     amount        = base_amount * (2 ** (step - 1)) if martingale_on else base_amount
 
-    bal = get_balance(token)
+    bal = get_balance(main_token)
     lottery_bal = bal.get('lottery', 0.0) if bal else 0.0
     if lottery_bal < amount:
         color_icon = "🔴" if color == "RED" else "🟢"
@@ -682,40 +685,42 @@ def do_auto_bet(period_hint, color):
         )
         return
 
-    # ── Live period ────────────────────────────────────────────────────────
-    live_period, sec = get_current_period(token)
+    # ── Live period (uses main token on dkwinapi.com) ───────────────────────
+    live_period, sec = get_current_period(main_token)
     if live_period and sec is not None and sec < 4:
         time.sleep(4 - sec)
-        live_period, sec = get_current_period(token)
+        live_period, sec = get_current_period(main_token)
     period = live_period or period_hint
 
-    resp = place_bet(token, period, color, amount)
+    # ── Bet uses lottery_token on ar-lottery01.com ──────────────────────────
+    resp = place_bet(lottery_token, period, color, amount)
 
-    # ── On 401: token rejected by server — force re-login and retry once ───
-    if resp and (resp.get('msg', '') == 'HTTP 401' or resp.get('code') == 401):
-        logging.warning("do_auto_bet: got 401, forcing token refresh...")
+    # ── On 401: force re-login and retry once with fresh lottery token ──────
+    if resp and resp.get('code') == 401:
+        logging.warning("do_auto_bet: 401 on bet — forcing full re-login...")
         session = get_session()
         if session and session.get('username') and session.get('password'):
-            new_token = login(session['username'], session['password'])
-            if new_token:
+            new_main, new_lottery = login(session['username'], session['password'])
+            if new_main and new_lottery:
                 new_expiry = (datetime.now() + timedelta(hours=2)).isoformat()
-                save_session(session['username'], new_token, new_expiry)
-                token = new_token
-                resp = place_bet(token, period, color, amount)
+                save_session(session['username'], new_main, new_expiry,
+                             password=session['password'], lottery_token=new_lottery)
+                lottery_token = new_lottery
+                resp = place_bet(lottery_token, period, color, amount)
             else:
                 _notify_admin("❌ Token refresh failed after 401 — please re-login manually.")
                 return
         else:
-            _notify_admin("❌ Got 401 but no stored credentials for auto re-login. Please re-login.")
+            _notify_admin("❌ Got 401 — no credentials stored. Please re-login.")
             return
 
     # Retry once if round-start transition (msgCode 405)
     if resp and resp.get('msgCode') == 405:
         time.sleep(5)
-        live_period2, _ = get_current_period(token)
+        live_period2, _ = get_current_period(main_token)
         if live_period2:
             period = live_period2
-        resp = place_bet(token, period, color, amount)
+        resp = place_bet(lottery_token, period, color, amount)
 
     color_icon = "🔴" if color == "RED" else "🟢"
     if resp and resp.get('code') == 0:
@@ -959,19 +964,23 @@ def testbet_command(message):
         bot.reply_to(message, "⚠️ Not logged in. Use 🔑 Login first.")
         return
 
-    token = session['token']
+    main_token    = session['token']
+    lottery_token = session.get('lottery_token')
     wait = bot.reply_to(message, "🔄 Running test bet (৳1 GREEN)...")
 
-    # Check balance first
-    bal = get_balance(token)
+    # Check balance using main token
+    bal = get_balance(main_token)
     bal_line = f"Lottery: ৳{bal['lottery']:.2f}" if bal else "balance fetch failed"
 
-    # Get current period
-    period, sec = get_current_period(token)
+    # Get current period using main token
+    period, sec = get_current_period(main_token)
     period_line = str(period) if period else "period fetch failed"
 
-    # Place ৳1 bet on GREEN
-    resp = place_bet(token, period or "test", "GREEN", 1)
+    # Place ৳1 bet using lottery token on ar-lottery01.com
+    if not lottery_token:
+        resp = {"code": -1, "msg": "No lottery token — re-login required"}
+    else:
+        resp = place_bet(lottery_token, period or "test", "GREEN", 1)
 
     result_text = (
         f"🧪 *TEST BET RESULT*\n"
@@ -980,7 +989,7 @@ def testbet_command(message):
         f"🎯 Period: `{period_line}`\n"
         f"📤 Response code: `{resp.get('code')}`\n"
         f"📝 Message: `{resp.get('msg')}`\n"
-        f"🔑 Token (first 20): `{str(token)[:20]}...`\n"
+        f"🔑 Lottery token: `{'✅ present' if lottery_token else '❌ missing'}`\n"
     )
     bot.edit_message_text(result_text, wait.chat.id, wait.message_id, parse_mode='Markdown')
 
@@ -1508,18 +1517,20 @@ def process_login(message):
         username, password = creds.split(':', 1)
         wait_msg = bot.reply_to(message, "🔄 Logging in, please wait...")
 
-        token = login(username, password)
-        if token:
+        main_token, lottery_token = login(username, password)
+        if main_token:
             token_expiry = (datetime.now() + timedelta(hours=2)).isoformat()
-            save_session(username, token, token_expiry, password=password)
-            bal = get_balance(token)
+            save_session(username, main_token, token_expiry, password=password, lottery_token=lottery_token)
+            bal = get_balance(main_token)
             if bal:
                 update_balance(bal['total'])
             bal_line = f"৳{bal['total']:,.2f} (Lottery: ৳{bal['lottery']:,.2f} | AR: ৳{bal['argame']:,.2f})" if bal else "N/A"
+            lottery_ok = "✅" if lottery_token else "❌ missing"
             text = (
                 f"✅ *LOGIN SUCCESSFUL*\n━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
                 f"👤 User: `{username}`\n"
                 f"💰 Balance: {bal_line}\n"
+                f"🎰 Lottery Token: {lottery_ok}\n"
                 f"⏳ Token valid until: {token_expiry[:19]}"
             )
             bot.edit_message_text(

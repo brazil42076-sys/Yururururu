@@ -394,14 +394,25 @@ def login(username, password):
         )
         if resp.status_code == 200:
             data = resp.json()
+            logging.info(f"LOGIN response keys: {list(data.keys())}")
+            inner = data.get('data') or {}
+            if isinstance(inner, dict):
+                logging.info(f"LOGIN data keys: {list(inner.keys())}")
+                logging.info(f"LOGIN data (partial): { {k: str(v)[:60] for k,v in inner.items()} }")
             token = (
                 data.get('token')
                 or data.get('accessToken')
-                or (data.get('data') or {}).get('token')
+                or inner.get('token')
+                or inner.get('accessToken')
+                or inner.get('arToken')
+                or inner.get('gameToken')
             )
+            logging.info(f"LOGIN extracted token (first 30): {str(token)[:30] if token else 'NONE'}")
             return token
+        logging.error(f"LOGIN failed HTTP {resp.status_code}: {resp.text[:300]}")
         return None
-    except Exception:
+    except Exception as e:
+        logging.error(f"LOGIN exception: {e}")
         return None
 
 # ============================================================
@@ -529,7 +540,11 @@ def place_bet(token, period, bet_type, amount):
             data = resp.json()
             logging.info(f"place_bet response: {data}")
             return data
-        logging.warning(f"place_bet HTTP {resp.status_code}: {resp.text[:200]}")
+        logging.warning(
+            f"place_bet HTTP {resp.status_code} | "
+            f"headers: {dict(resp.headers)} | "
+            f"body: {resp.text[:500]}"
+        )
         return {"code": resp.status_code, "msg": f"HTTP {resp.status_code}", "msgCode": -1}
     except requests.exceptions.Timeout:
         logging.error("place_bet: request timed out")
@@ -930,6 +945,45 @@ def get_premium_keyboard():
 # ============================================================
 # BOT HANDLERS
 # ============================================================
+
+@bot.message_handler(commands=['testbet'])
+def testbet_command(message):
+    """Manually place a ৳1 test bet on GREEN to verify the API works."""
+    user_id = message.from_user.id
+    if not is_premium(user_id):
+        bot.reply_to(message, "❌ Access Denied")
+        return
+
+    session = get_session()
+    if not session or not session['token']:
+        bot.reply_to(message, "⚠️ Not logged in. Use 🔑 Login first.")
+        return
+
+    token = session['token']
+    wait = bot.reply_to(message, "🔄 Running test bet (৳1 GREEN)...")
+
+    # Check balance first
+    bal = get_balance(token)
+    bal_line = f"Lottery: ৳{bal['lottery']:.2f}" if bal else "balance fetch failed"
+
+    # Get current period
+    period, sec = get_current_period(token)
+    period_line = str(period) if period else "period fetch failed"
+
+    # Place ৳1 bet on GREEN
+    resp = place_bet(token, period or "test", "GREEN", 1)
+
+    result_text = (
+        f"🧪 *TEST BET RESULT*\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"💳 {bal_line}\n"
+        f"🎯 Period: `{period_line}`\n"
+        f"📤 Response code: `{resp.get('code')}`\n"
+        f"📝 Message: `{resp.get('msg')}`\n"
+        f"🔑 Token (first 20): `{str(token)[:20]}...`\n"
+    )
+    bot.edit_message_text(result_text, wait.chat.id, wait.message_id, parse_mode='Markdown')
+
 
 @bot.message_handler(commands=['start'])
 def start_command(message):

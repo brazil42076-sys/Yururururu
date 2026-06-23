@@ -16,6 +16,16 @@ GAME_URL = "https://dkwin9.com/#/saasLottery/WinGo?gameCode=WinGo_1M&lottery=Win
 LOGIN_URL = "https://dkwin9.com/#/login"
 HOME_URL  = "https://dkwin9.com"
 
+# System Chromium installed via Nix (avoids missing-library issues with
+# Playwright's bundled headless-shell)
+import shutil as _shutil
+_SYSTEM_CHROMIUM = (
+    "/nix/store/qa9cnw4v5xkxyip6mb9kxqfq1z4x2dx1-chromium-138.0.7204.100/bin/chromium"
+    or _shutil.which("chromium")
+    or _shutil.which("chromium-browser")
+    or _shutil.which("google-chrome")
+)
+
 # ── selectors (ordered by likelihood) ─────────────────────────────────────────
 
 # Login form
@@ -167,19 +177,27 @@ class BrowserSession:
     # ── lifecycle ──────────────────────────────────────────────────────────────
 
     def _launch(self):
-        """Launch Playwright + headless Chromium."""
+        """Launch Playwright + system Chromium (Nix-managed binary)."""
         if self._browser and self._browser.is_connected():
             return
         self._pw = sync_playwright().start()
-        self._browser = self._pw.chromium.launch(
+        launch_kwargs = dict(
             headless=True,
             args=[
                 "--no-sandbox",
                 "--disable-setuid-sandbox",
                 "--disable-dev-shm-usage",
+                "--disable-gpu",
                 "--disable-blink-features=AutomationControlled",
+                "--disable-software-rasterizer",
             ],
         )
+        if _SYSTEM_CHROMIUM:
+            import os as _os
+            if _os.path.isfile(_SYSTEM_CHROMIUM):
+                launch_kwargs["executable_path"] = _SYSTEM_CHROMIUM
+                log.info(f"Using system Chromium: {_SYSTEM_CHROMIUM}")
+        self._browser = self._pw.chromium.launch(**launch_kwargs)
         self._context = self._browser.new_context(
             viewport={"width": 390, "height": 844},
             user_agent=(

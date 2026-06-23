@@ -246,6 +246,18 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   font-size: .72rem; color: var(--muted); margin-top: 4px; text-align: center;
 }
 .pred-waiting { color: var(--muted) !important; font-size: 1rem !important; }
+.pred-confidence {
+  font-size: .8rem; font-weight: 600; letter-spacing: .03em;
+  margin-top: 4px; color: var(--muted); text-align: center;
+}
+.pred-confidence.conf-high { color: var(--green); }
+.pred-confidence.conf-mid  { color: var(--gold); }
+.pred-probs {
+  display: flex; justify-content: center; gap: 16px;
+  font-size: .8rem; margin-top: 5px; font-weight: 500;
+}
+.pred-probs .prob-red   { color: var(--red); }
+.pred-probs .prob-green { color: var(--green); }
 .stat-val.gold { color: var(--gold); }
 .gold { color: var(--gold); }
 .gold-fill { background: var(--gold) !important; }

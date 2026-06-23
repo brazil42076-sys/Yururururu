@@ -106,7 +106,7 @@ async function refreshStatus() {
     $('period-display').textContent = d.current_period ? `#${d.current_period}` : '—';
     updateCountdown(d.countdown || 0);
 
-    // Prediction — from Telegram channel
+    // Prediction — from ColorAI engine
     const pred = d.prediction || {};
     const predColor = (pred.color || '').toUpperCase();
     const predEl = $('pred-color');
@@ -114,15 +114,24 @@ async function refreshStatus() {
       predEl.textContent = predColor === 'GREEN' ? '🟢 GREEN' : '🔴 RED';
       predEl.className = 'pred-color ' + (predColor === 'GREEN' ? 'pred-green' : 'pred-red');
     } else {
-      predEl.textContent = 'Waiting for signal...';
+      predEl.textContent = 'Analyzing...';
       predEl.className = 'pred-color pred-waiting';
     }
+    const confEl = $('pred-confidence');
+    if (pred.confidence) {
+      confEl.textContent = `Confidence: ${pred.confidence}%`;
+      confEl.className = 'pred-confidence' + (pred.confidence >= 70 ? ' conf-high' : pred.confidence >= 60 ? ' conf-mid' : '');
+    } else {
+      confEl.textContent = '';
+    }
+    $('prob-red-bar').textContent   = `🔴 ${pred.prob_red   ?? '—'}%`;
+    $('prob-green-bar').textContent = `🟢 ${pred.prob_green ?? '—'}%`;
     const metaEl = $('pred-meta');
     if (pred.period) {
       const t = pred.time ? new Date(pred.time).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'}) : '';
       metaEl.textContent = `Period #${(pred.period||'').slice(-6)}${t ? ' · ' + t : ''}`;
     } else {
-      metaEl.textContent = 'No signal yet from channel';
+      metaEl.textContent = 'Waiting for first round data...';
     }
 
     // Prediction stats
@@ -200,20 +209,26 @@ function updatePredictionStats(ps) {
   const list = $('pred-history-list');
   if (ps.recent && ps.recent.length) {
     list.innerHTML = ps.recent.map(r => {
-      const colTag = (r.predicted_color || '').toUpperCase() === 'RED'
+      // ai_results fields: issue, actual_number, actual_category, predicted_category, win
+      const predCat = (r.predicted_category || r.predicted_color || '').toLowerCase();
+      const colTag  = predCat === 'red'
         ? `<span class="tag tag-red">🔴 RED</span>`
         : `<span class="tag tag-green">🟢 GREEN</span>`;
+      const wonVal  = r.win ?? r.won;
       let resultTag = `<span class="tag tag-pending">⏳</span>`;
-      if (r.won === 1)       resultTag = `<span class="tag tag-win">✅ WIN</span>`;
-      else if (r.won === 0)  resultTag = `<span class="tag tag-loss">❌ LOSS</span>`;
-      const periodShort = (r.period || '').slice(-6);
+      if (wonVal === 1)       resultTag = `<span class="tag tag-win">✅ WIN</span>`;
+      else if (wonVal === 0)  resultTag = `<span class="tag tag-loss">❌ LOSS</span>`;
+      const periodShort = (r.issue || r.period || '').slice(-6);
+      const actualCat = r.actual_category || r.actual_color || '';
+      const actualTag = actualCat
+        ? `<span style="color:var(--muted);font-size:.72rem">→${actualCat}</span>` : '';
       return `<div class="pred-row">
         <span style="font-family:monospace;color:var(--muted);font-size:.76rem">#${periodShort}</span>
-        ${colTag}${resultTag}
+        ${colTag}${actualTag}${resultTag}
       </div>`;
     }).join('');
   } else {
-    list.innerHTML = '<div style="color:var(--muted);font-size:.85rem;padding:.5rem 0">No predictions yet from channel</div>';
+    list.innerHTML = '<div style="color:var(--muted);font-size:.85rem;padding:.5rem 0">No predictions yet — waiting for first round...</div>';
   }
 }
 

@@ -28,16 +28,26 @@ HISTORY_URL = 'https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.
 CURRENT_URL = 'https://draw.ar-lottery01.com/WinGo/WinGo_1M.json'
 
 # ============================================================
-# TELEGRAM PREDICTION CONFIG (from bot.py)
+# COLOR / CATEGORY MAPS  (matches attached ColorAI bot)
 # ============================================================
-BOT_TOKEN  = "8875019660:AAF-eeTNeFflg-rsjHAH6mC7OhaT9PdFeJ0"
-CHANNEL_ID = '-1004387854784'
-TG_API     = f"https://api.telegram.org/bot{BOT_TOKEN}"
+COLOR_MAP = {
+    0:"Red Purple", 1:"Green", 2:"Red",   3:"Green", 4:"Red",
+    5:"Green Purple", 6:"Red", 7:"Green", 8:"Red",   9:"Green"
+}
+CATEGORY_MAP = {
+    0:"red", 1:"green", 2:"red",  3:"green", 4:"red",
+    5:"green", 6:"red", 7:"green", 8:"red",  9:"green"
+}
+PRED_EMOJI = {"red": "🔴", "green": "🟢"}
 
-# In-memory latest prediction
-_latest_prediction = {"period": None, "color": None, "time": None}
+def get_category(n):
+    return CATEGORY_MAP.get(int(n), "unknown")
+
+# In-memory latest prediction (thread-safe)
+_latest_prediction = {"period": None, "color": None, "confidence": 0,
+                       "prob_red": 50, "prob_green": 50, "time": None}
 _prediction_lock   = threading.Lock()
-_tg_offset         = 0
+_last_checked_issue = None
 
 # ============================================================
 # DATABASE
@@ -81,15 +91,23 @@ def init_db():
             id INTEGER PRIMARY KEY CHECK (id=1),
             username TEXT, password TEXT
         )""")
+    cur.execute("DROP TABLE IF EXISTS predictions")
     cur.execute("""
         CREATE TABLE IF NOT EXISTS predictions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            period TEXT UNIQUE,
-            predicted_color TEXT,
-            actual_color TEXT,
-            won INTEGER,
-            created_at TEXT,
-            resolved_at TEXT
+            issue TEXT PRIMARY KEY,
+            color_category TEXT,
+            confidence INTEGER,
+            breakdown TEXT,
+            created_at TEXT
+        )""")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ai_results (
+            issue TEXT PRIMARY KEY,
+            actual_number INTEGER,
+            actual_category TEXT,
+            predicted_category TEXT,
+            win INTEGER,
+            created_at TEXT
         )""")
     for tbl in ['stats', 'settings', 'sessions']:
         cur.execute(f"INSERT OR IGNORE INTO {tbl} (id) VALUES (1)")
@@ -151,131 +169,309 @@ def fetch_recent_history(count=20):
     return []
 
 # ============================================================
-# TELEGRAM PREDICTION SYSTEM (mirrors bot.py logic)
+# COLOR AI ENGINE  (ported from attached color_predictor bot)
+# Multi-model ensemble: Markov chains (order 1-3), Frequency
+# reversion, Streak/anti-streak, Alternation rhythm, Recency
 # ============================================================
 
-def parse_prediction(text):
-    """
-    Parse a PREDICTION channel message.
-    Format:  🎯 Period: 011064 / 🎨 Color: 🔴 RED
-    Returns (period_str, 'RED'|'GREEN') or (None, None).
-    """
-    period_m = re.search(r'Period[:\s]+(\d+)', text)
-    color_m  = re.search(r'Color[:\s🔴🟢]+\s*(RED|GREEN)', text, re.IGNORECASE)
-    if period_m and color_m:
-        return period_m.group(1).strip(), color_m.group(1).upper()
-    return None, None
+import math, random, json as _json
+from collections import Counter, defaultdict
 
-def parse_result(text):
-    """
-    Parse a RESULT channel message.
-    Format:  🎯 Period: 011064 / ✅ WIN!  or  ❌ LOSS!
-    Returns (period_str, True=win/False=loss) or (None, None).
-    """
-    period_m = re.search(r'Period[:\s]+(\d+)', text)
-    win_m    = re.search(r'(✅\s*WIN|❌\s*LOSS)', text)
-    if period_m and win_m:
-        won = 'WIN' in win_m.group(1).upper()
-        return period_m.group(1).strip(), won
-    return None, None
+class ColorAI:
+    CATS   = ["red", "green"]
+    PRIORS = {"red": 0.50, "green": 0.50}
 
-def _save_prediction_db(period, color):
+    def __init__(self, cats):
+        self.cats = cats
+        self.n    = len(cats)
+
+    def markov(self):
+        s = defaultdict(float)
+        if self.n >= 2:
+            t = defaultdict(Counter)
+            for i in range(self.n - 1):
+                t[self.cats[i]][self.cats[i+1]] += 1
+            last = self.cats[-1]
+            if last in t:
+                tot = sum(t[last].values())
+                for c, v in t[last].items():
+                    s[c] += (v / tot) * 45
+        if self.n >= 3:
+            t2 = defaultdict(Counter)
+            for i in range(self.n - 2):
+                t2[(self.cats[i], self.cats[i+1])][self.cats[i+2]] += 1
+            k = (self.cats[-2], self.cats[-1])
+            if k in t2:
+                tot = sum(t2[k].values())
+                for c, v in t2[k].items():
+                    s[c] += (v / tot) * 30
+        if self.n >= 4:
+            t3 = defaultdict(Counter)
+            for i in range(self.n - 3):
+                t3[(self.cats[i], self.cats[i+1], self.cats[i+2])][self.cats[i+3]] += 1
+            k = (self.cats[-3], self.cats[-2], self.cats[-1])
+            if k in t3:
+                tot = sum(t3[k].values())
+                for c, v in t3[k].items():
+                    s[c] += (v / tot) * 20
+        return s
+
+    def reversion(self):
+        s = defaultdict(float)
+        window = min(self.n, 60)
+        freq = Counter(self.cats[-window:])
+        for cat, prior in self.PRIORS.items():
+            deficit = window * prior - freq.get(cat, 0)
+            if deficit > 0:
+                s[cat] += deficit * 2.5
+        return s
+
+    def streak(self):
+        s = defaultdict(float)
+        if self.n < 3:
+            return s
+        last = self.cats[-1]
+        streak_len = 0
+        for c in reversed(self.cats):
+            if c == last:
+                streak_len += 1
+            else:
+                break
+        if streak_len >= 3:
+            for cat in self.CATS:
+                if cat != last:
+                    s[cat] += min(streak_len * 4, 20)
+        elif streak_len == 2:
+            s[last] += 5
+        return s
+
+    def alternation(self):
+        s = defaultdict(float)
+        if self.n < 6:
+            return s
+        recent = self.cats[-8:]
+        alt_rate = sum(1 for i in range(1, len(recent)) if recent[i] != recent[i-1]) / (len(recent) - 1)
+        last = self.cats[-1]
+        if alt_rate > 0.70:
+            for cat in self.CATS:
+                if cat != last:
+                    s[cat] += 15
+        elif alt_rate < 0.35:
+            s[last] += 10
+        return s
+
+    def recency(self):
+        s = defaultdict(float)
+        for i, cat in enumerate(self.cats):
+            s[cat] += (i + 1) / self.n
+        for cat in self.CATS:
+            s[cat] = -s[cat] * 3
+        return s
+
+    @staticmethod
+    def softmax_sample(scores, cats, temperature=1.15):
+        raw     = [scores.get(c, 0.0) for c in cats]
+        mn      = min(raw)
+        shifted = [r - mn for r in raw]
+        exp_s   = [math.exp(v / temperature) for v in shifted]
+        total   = sum(exp_s)
+        probs   = [e / total for e in exp_s]
+        chosen  = random.choices(cats, weights=probs, k=1)[0]
+        return chosen, {c: round(probs[i], 4) for i, c in enumerate(cats)}
+
+    def predict(self):
+        if self.n < 5:
+            cat = random.choices(self.CATS, weights=[0.50, 0.50])[0]
+            return {"color_category": cat, "confidence": 50,
+                    "probs": self.PRIORS.copy(), "signals": {}}
+        m1 = self.markov()
+        m2 = self.reversion()
+        m3 = self.streak()
+        m4 = self.alternation()
+        m5 = self.recency()
+        combined = defaultdict(float)
+        for model_dict, weight in [(m1,40),(m2,20),(m3,20),(m4,15),(m5,5)]:
+            vals = [model_dict.get(c, 0.0) for c in self.CATS]
+            mn, mx = min(vals), max(vals)
+            span = mx - mn if mx != mn else 1
+            for cat in self.CATS:
+                combined[cat] += ((model_dict.get(cat, 0.0) - mn) / span) * weight
+        for cat in self.CATS:
+            combined[cat] = combined[cat] * 0.85 + self.PRIORS[cat] * 15
+        chosen, probs = self.softmax_sample(combined, self.CATS, temperature=1.15)
+        confidence = max(52, min(90, int(probs[chosen] * 100)))
+        return {
+            "color_category": chosen,
+            "confidence": confidence,
+            "probs": probs,
+            "signals": {
+                "markov_top": max(m1, key=m1.get) if m1 else None,
+                "streak_top": max(m3, key=m3.get) if m3 else None,
+                "revert_top": max(m2, key=m2.get) if m2 else None,
+                "alt_top":    max(m4, key=m4.get) if m4 else None,
+            }
+        }
+
+
+def _ai_predict_from_history(rounds):
+    """Run ColorAI on a list of history items from the public API."""
+    numbers = []
+    for item in rounds:
+        try:
+            numbers.append(int(item.get("number", 0)))
+        except Exception:
+            pass
+    if not numbers:
+        return None
+    cats = [get_category(n) for n in numbers]
+    return ColorAI(cats).predict()
+
+
+# ---- Prediction DB helpers ----
+
+def _pred_db_save(issue, color_cat, confidence, breakdown):
     try:
         con = get_db()
         con.execute(
-            "INSERT OR IGNORE INTO predictions (period, predicted_color, created_at) VALUES (?,?,?)",
-            (period, color, datetime.now().isoformat())
+            "INSERT OR REPLACE INTO predictions (issue,color_category,confidence,breakdown,created_at) VALUES (?,?,?,?,?)",
+            (issue, color_cat, confidence, _json.dumps(breakdown), datetime.now().isoformat())
         )
         con.commit()
         con.close()
     except Exception as e:
-        logging.error(f"_save_prediction_db error: {e}")
+        logging.error(f"_pred_db_save: {e}")
 
-def _update_prediction_result_db(period, won):
+def _pred_db_get(issue):
+    try:
+        con = get_db()
+        row = con.execute("SELECT * FROM predictions WHERE issue=?", (issue,)).fetchone()
+        con.close()
+        if row:
+            return {"issue": row[0], "color_category": row[1], "confidence": row[2],
+                    "breakdown": _json.loads(row[3]) if row[3] else {}}
+    except Exception:
+        pass
+    return None
+
+def _pred_db_delete(issue):
+    try:
+        con = get_db()
+        con.execute("DELETE FROM predictions WHERE issue=?", (issue,))
+        con.commit()
+        con.close()
+    except Exception as e:
+        logging.error(f"_pred_db_delete: {e}")
+
+def _pred_db_save_result(issue, actual_num, pred):
+    actual_cat = get_category(actual_num)
+    win = 1 if pred["color_category"] == actual_cat else 0
     try:
         con = get_db()
         con.execute(
-            "UPDATE predictions SET won=?, resolved_at=? WHERE period=?",
-            (1 if won else 0, datetime.now().isoformat(), period)
+            "INSERT OR REPLACE INTO ai_results (issue,actual_number,actual_category,predicted_category,win,created_at) VALUES (?,?,?,?,?,?)",
+            (issue, actual_num, actual_cat, pred["color_category"], win, datetime.now().isoformat())
         )
         con.commit()
         con.close()
     except Exception as e:
-        logging.error(f"_update_prediction_result_db error: {e}")
-
-def _poll_telegram():
-    """Fetch new channel posts via getUpdates and extract predictions/results."""
-    global _tg_offset
-    try:
-        resp = requests.get(
-            f"{TG_API}/getUpdates",
-            params={"offset": _tg_offset, "timeout": 5, "allowed_updates": ["channel_post"]},
-            timeout=12
-        )
-        if resp.status_code != 200:
-            return
-        updates = resp.json().get("result", [])
-        for upd in updates:
-            _tg_offset = upd["update_id"] + 1
-            post = upd.get("channel_post", {})
-            chat_id = str(post.get("chat", {}).get("id", ""))
-            if chat_id != str(CHANNEL_ID):
-                continue
-            text = post.get("text", "") or post.get("caption", "")
-            if not text:
-                continue
-
-            if "PREDICTION" in text.upper() or "🔮" in text or "Color" in text:
-                period, color = parse_prediction(text)
-                if period and color:
-                    with _prediction_lock:
-                        _latest_prediction["period"] = period
-                        _latest_prediction["color"]  = color
-                        _latest_prediction["time"]   = datetime.now().isoformat()
-                    _save_prediction_db(period, color)
-                    logging.info(f"[TG-PRED] period={period} color={color}")
-
-            if "WIN" in text.upper() or "LOSS" in text.upper() or "RESULT" in text.upper():
-                period, won = parse_result(text)
-                if period is not None:
-                    _update_prediction_result_db(period, won)
-                    logging.info(f"[TG-RESULT] period={period} won={won}")
-    except Exception as e:
-        logging.error(f"_poll_telegram error: {e}")
-
-def _prediction_thread_loop():
-    """Background thread: continuously poll Telegram for new predictions."""
-    logging.info("Telegram prediction poller started")
-    while True:
-        _poll_telegram()
-        time.sleep(10)
+        logging.error(f"_pred_db_save_result: {e}")
+    return win, actual_cat
 
 def get_prediction_stats():
     """Return prediction accuracy stats from DB."""
     try:
         con = get_db()
-        total    = con.execute("SELECT COUNT(*) FROM predictions").fetchone()[0]
-        resolved = con.execute("SELECT COUNT(*) FROM predictions WHERE won IS NOT NULL").fetchone()[0]
-        wins     = con.execute("SELECT COUNT(*) FROM predictions WHERE won=1").fetchone()[0]
-        recent   = con.execute(
-            "SELECT period, predicted_color, actual_color, won, created_at, resolved_at "
-            "FROM predictions ORDER BY id DESC LIMIT 20"
+        row = con.execute("SELECT COUNT(*),SUM(win) FROM ai_results").fetchone()
+        total = row[0] or 0
+        wins  = int(row[1] or 0)
+        losses = total - wins
+        win_rate = round(wins / total * 100, 1) if total > 0 else 0.0
+        recent = con.execute(
+            "SELECT issue,actual_number,actual_category,predicted_category,win "
+            "FROM ai_results ORDER BY issue DESC LIMIT 20"
         ).fetchall()
         con.close()
-        losses   = resolved - wins
-        win_rate = round(wins / resolved * 100, 1) if resolved > 0 else 0.0
         return {
             "total":    total,
-            "resolved": resolved,
+            "resolved": total,
             "wins":     wins,
             "losses":   losses,
-            "pending":  total - resolved,
+            "pending":  0,
             "win_rate": win_rate,
             "recent":   [dict(r) for r in recent],
         }
     except Exception as e:
-        logging.error(f"get_prediction_stats error: {e}")
-        return {"total": 0, "resolved": 0, "wins": 0, "losses": 0, "pending": 0, "win_rate": 0.0, "recent": []}
+        logging.error(f"get_prediction_stats: {e}")
+        return {"total":0,"resolved":0,"wins":0,"losses":0,"pending":0,"win_rate":0.0,"recent":[]}
+
+
+# ---- Background prediction loop ----
+
+def _prediction_thread_loop():
+    """
+    Runs every 8 s — mirrors auto_loop() from the attached ColorAI bot.
+    1. Check if the last round's result is known → record win/loss.
+    2. Generate a fresh prediction for the current live round.
+    """
+    global _last_checked_issue
+    logging.info("[AI] Color prediction loop started")
+    while True:
+        try:
+            current = fetch_current_round()
+            rounds  = fetch_recent_history(100)
+
+            if current and rounds:
+                live_issue  = (current.get("current") or current.get("next") or {}).get("issueNumber")
+                latest_done = rounds[0]
+                done_issue  = latest_done.get("issueNumber", "")
+
+                # --- record result of just-finished round ---
+                if done_issue and done_issue != _last_checked_issue:
+                    pred = _pred_db_get(done_issue)
+                    if pred:
+                        actual_num = int(latest_done.get("number", 0))
+                        win, actual_cat = _pred_db_save_result(done_issue, actual_num, pred)
+                        _pred_db_delete(done_issue)
+                        stats = get_prediction_stats()
+                        outcome = "WIN" if win else "LOSS"
+                        logging.info(f"[AI-RESULT] {done_issue}: actual={actual_cat} pred={pred['color_category']} → {outcome} | WR={stats['win_rate']}%")
+                    _last_checked_issue = done_issue
+
+                # --- generate prediction for current live round ---
+                if live_issue and not _pred_db_get(live_issue):
+                    result = _ai_predict_from_history(rounds)
+                    if result:
+                        _pred_db_save(
+                            live_issue,
+                            result["color_category"],
+                            result["confidence"],
+                            {"probs": result["probs"], "signals": result["signals"]}
+                        )
+                        with _prediction_lock:
+                            _latest_prediction["period"]     = live_issue
+                            _latest_prediction["color"]      = result["color_category"].upper()
+                            _latest_prediction["confidence"] = result["confidence"]
+                            _latest_prediction["prob_red"]   = int(result["probs"].get("red",   0.5) * 100)
+                            _latest_prediction["prob_green"] = int(result["probs"].get("green", 0.5) * 100)
+                            _latest_prediction["time"]       = datetime.now().isoformat()
+                        logging.info(f"[AI-PRED] {live_issue}: {result['color_category']} ({result['confidence']}%)")
+                elif live_issue:
+                    # refresh in-memory from DB if we missed startup
+                    saved = _pred_db_get(live_issue)
+                    if saved:
+                        probs = saved["breakdown"].get("probs", {})
+                        with _prediction_lock:
+                            if _latest_prediction["period"] != live_issue:
+                                _latest_prediction["period"]     = live_issue
+                                _latest_prediction["color"]      = saved["color_category"].upper()
+                                _latest_prediction["confidence"] = saved["confidence"]
+                                _latest_prediction["prob_red"]   = int(probs.get("red",   0.5) * 100)
+                                _latest_prediction["prob_green"] = int(probs.get("green", 0.5) * 100)
+                                _latest_prediction["time"]       = datetime.now().isoformat()
+
+        except Exception as e:
+            logging.error(f"[AI-LOOP] {e}")
+        time.sleep(8)
 
 # ============================================================
 # AUTO-BET ENGINE
@@ -332,7 +528,7 @@ def _autobet_loop():
                 time.sleep(3)
                 continue
 
-            # predict — use latest Telegram channel signal
+            # predict — use latest ColorAI signal
             with _prediction_lock:
                 color = _latest_prediction.get("color") or "GREEN"
 

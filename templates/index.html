@@ -91,8 +91,9 @@
         </div>
         <!-- PREDICTION -->
         <div class="prediction-box" id="prediction-box">
-          <div class="pred-label">AI Prediction</div>
-          <div class="pred-color" id="pred-color">—</div>
+          <div class="pred-label">📡 Telegram Prediction</div>
+          <div class="pred-color" id="pred-color">Waiting...</div>
+          <div class="pred-meta" id="pred-meta"></div>
         </div>
       </div>
 
@@ -154,6 +155,54 @@
 
     <!-- RIGHT: STATS + HISTORY -->
     <div class="col-right">
+
+      <!-- PREDICTION STATS -->
+      <div class="card pred-stats-card">
+        <div class="card-header">
+          <span>🔮 Prediction Statistics</span>
+          <span class="pred-source-badge">📡 Telegram Channel</span>
+        </div>
+        <div class="stats-grid">
+          <div class="stat-item">
+            <div class="stat-val green" id="ps-wins">0</div>
+            <div class="stat-lbl">Correct</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-val red" id="ps-losses">0</div>
+            <div class="stat-lbl">Wrong</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-val" id="ps-total">0</div>
+            <div class="stat-lbl">Total</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-val gold" id="ps-winrate">0%</div>
+            <div class="stat-lbl">Accuracy</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-val" id="ps-pending">0</div>
+            <div class="stat-lbl">Pending</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-val" id="ps-period">—</div>
+            <div class="stat-lbl">Last Period</div>
+          </div>
+        </div>
+        <div class="winrate-bar-wrap">
+          <div class="winrate-bar">
+            <div class="winrate-fill gold-fill" id="ps-wr-fill"></div>
+          </div>
+          <div class="winrate-labels">
+            <span class="green" id="ps-wr-wins-label">0✓</span>
+            <span class="red" id="ps-wr-losses-label">0✗</span>
+          </div>
+        </div>
+        <!-- Recent prediction history -->
+        <div class="pred-history-wrap">
+          <div class="pred-history-title">Recent Predictions</div>
+          <div id="pred-history-list" class="pred-history-list"></div>
+        </div>
+      </div>
 
       <!-- STATS -->
       <div class="card stats-card">

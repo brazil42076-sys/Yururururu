@@ -241,6 +241,28 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
 .tag-loss   { background: rgba(239,68,68,.15);  color: var(--red); }
 .empty-state { padding: 30px; text-align: center; color: var(--muted); font-size: .85rem; }
 
+/* ---- PREDICTION ---- */
+.pred-meta {
+  font-size: .72rem; color: var(--muted); margin-top: 4px; text-align: center;
+}
+.pred-waiting { color: var(--muted) !important; font-size: 1rem !important; }
+.stat-val.gold { color: var(--gold); }
+.gold { color: var(--gold); }
+.gold-fill { background: var(--gold) !important; }
+
+.pred-source-badge {
+  font-size: .7rem; background: rgba(59,130,246,.15);
+  color: var(--blue); border-radius: 6px; padding: 2px 8px;
+  border: 1px solid rgba(59,130,246,.3);
+}
+
+.pred-history-wrap { margin-top: 12px; }
+.pred-history-title { font-size: .72rem; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 6px; }
+.pred-history-list { display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow-y: auto; }
+.pred-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--border); font-size: .82rem; }
+.pred-row:last-child { border-bottom: none; }
+.tag-pending { background: rgba(245,158,11,.15); color: var(--gold); }
+
 /* ---- STATUS BAR ---- */
 .statusbar {
   position: fixed; bottom: 0; left: 0; right: 0;

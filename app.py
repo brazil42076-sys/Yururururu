@@ -6,6 +6,7 @@ dkwin9.com, confirm the disclaimer, and place Red/Green bets directly
 on the game page.
 """
 
+import re
 import time
 import json
 import logging
@@ -25,6 +26,18 @@ app.secret_key = os.urandom(24)
 
 HISTORY_URL = 'https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json'
 CURRENT_URL = 'https://draw.ar-lottery01.com/WinGo/WinGo_1M.json'
+
+# ============================================================
+# TELEGRAM PREDICTION CONFIG (from bot.py)
+# ============================================================
+BOT_TOKEN  = "8875019660:AAF-eeTNeFflg-rsjHAH6mC7OhaT9PdFeJ0"
+CHANNEL_ID = '-1004387854784'
+TG_API     = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
+# In-memory latest prediction
+_latest_prediction = {"period": None, "color": None, "time": None}
+_prediction_lock   = threading.Lock()
+_tg_offset         = 0
 
 # ============================================================
 # DATABASE
@@ -67,6 +80,16 @@ def init_db():
         CREATE TABLE IF NOT EXISTS sessions (
             id INTEGER PRIMARY KEY CHECK (id=1),
             username TEXT, password TEXT
+        )""")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS predictions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            period TEXT UNIQUE,
+            predicted_color TEXT,
+            actual_color TEXT,
+            won INTEGER,
+            created_at TEXT,
+            resolved_at TEXT
         )""")
     for tbl in ['stats', 'settings', 'sessions']:
         cur.execute(f"INSERT OR IGNORE INTO {tbl} (id) VALUES (1)")
@@ -127,12 +150,132 @@ def fetch_recent_history(count=20):
         pass
     return []
 
-def predict_color(history):
-    if not history:
-        return "GREEN"
-    red_count = sum(1 for h in history[:5]
-                    if 'red' in (h.get('color') or h.get('colour') or '').lower())
-    return "RED" if red_count >= 3 else "GREEN"
+# ============================================================
+# TELEGRAM PREDICTION SYSTEM (mirrors bot.py logic)
+# ============================================================
+
+def parse_prediction(text):
+    """
+    Parse a PREDICTION channel message.
+    Format:  🎯 Period: 011064 / 🎨 Color: 🔴 RED
+    Returns (period_str, 'RED'|'GREEN') or (None, None).
+    """
+    period_m = re.search(r'Period[:\s]+(\d+)', text)
+    color_m  = re.search(r'Color[:\s🔴🟢]+\s*(RED|GREEN)', text, re.IGNORECASE)
+    if period_m and color_m:
+        return period_m.group(1).strip(), color_m.group(1).upper()
+    return None, None
+
+def parse_result(text):
+    """
+    Parse a RESULT channel message.
+    Format:  🎯 Period: 011064 / ✅ WIN!  or  ❌ LOSS!
+    Returns (period_str, True=win/False=loss) or (None, None).
+    """
+    period_m = re.search(r'Period[:\s]+(\d+)', text)
+    win_m    = re.search(r'(✅\s*WIN|❌\s*LOSS)', text)
+    if period_m and win_m:
+        won = 'WIN' in win_m.group(1).upper()
+        return period_m.group(1).strip(), won
+    return None, None
+
+def _save_prediction_db(period, color):
+    try:
+        con = get_db()
+        con.execute(
+            "INSERT OR IGNORE INTO predictions (period, predicted_color, created_at) VALUES (?,?,?)",
+            (period, color, datetime.now().isoformat())
+        )
+        con.commit()
+        con.close()
+    except Exception as e:
+        logging.error(f"_save_prediction_db error: {e}")
+
+def _update_prediction_result_db(period, won):
+    try:
+        con = get_db()
+        con.execute(
+            "UPDATE predictions SET won=?, resolved_at=? WHERE period=?",
+            (1 if won else 0, datetime.now().isoformat(), period)
+        )
+        con.commit()
+        con.close()
+    except Exception as e:
+        logging.error(f"_update_prediction_result_db error: {e}")
+
+def _poll_telegram():
+    """Fetch new channel posts via getUpdates and extract predictions/results."""
+    global _tg_offset
+    try:
+        resp = requests.get(
+            f"{TG_API}/getUpdates",
+            params={"offset": _tg_offset, "timeout": 5, "allowed_updates": ["channel_post"]},
+            timeout=12
+        )
+        if resp.status_code != 200:
+            return
+        updates = resp.json().get("result", [])
+        for upd in updates:
+            _tg_offset = upd["update_id"] + 1
+            post = upd.get("channel_post", {})
+            chat_id = str(post.get("chat", {}).get("id", ""))
+            if chat_id != str(CHANNEL_ID):
+                continue
+            text = post.get("text", "") or post.get("caption", "")
+            if not text:
+                continue
+
+            if "PREDICTION" in text.upper() or "🔮" in text or "Color" in text:
+                period, color = parse_prediction(text)
+                if period and color:
+                    with _prediction_lock:
+                        _latest_prediction["period"] = period
+                        _latest_prediction["color"]  = color
+                        _latest_prediction["time"]   = datetime.now().isoformat()
+                    _save_prediction_db(period, color)
+                    logging.info(f"[TG-PRED] period={period} color={color}")
+
+            if "WIN" in text.upper() or "LOSS" in text.upper() or "RESULT" in text.upper():
+                period, won = parse_result(text)
+                if period is not None:
+                    _update_prediction_result_db(period, won)
+                    logging.info(f"[TG-RESULT] period={period} won={won}")
+    except Exception as e:
+        logging.error(f"_poll_telegram error: {e}")
+
+def _prediction_thread_loop():
+    """Background thread: continuously poll Telegram for new predictions."""
+    logging.info("Telegram prediction poller started")
+    while True:
+        _poll_telegram()
+        time.sleep(10)
+
+def get_prediction_stats():
+    """Return prediction accuracy stats from DB."""
+    try:
+        con = get_db()
+        total    = con.execute("SELECT COUNT(*) FROM predictions").fetchone()[0]
+        resolved = con.execute("SELECT COUNT(*) FROM predictions WHERE won IS NOT NULL").fetchone()[0]
+        wins     = con.execute("SELECT COUNT(*) FROM predictions WHERE won=1").fetchone()[0]
+        recent   = con.execute(
+            "SELECT period, predicted_color, actual_color, won, created_at, resolved_at "
+            "FROM predictions ORDER BY id DESC LIMIT 20"
+        ).fetchall()
+        con.close()
+        losses   = resolved - wins
+        win_rate = round(wins / resolved * 100, 1) if resolved > 0 else 0.0
+        return {
+            "total":    total,
+            "resolved": resolved,
+            "wins":     wins,
+            "losses":   losses,
+            "pending":  total - resolved,
+            "win_rate": win_rate,
+            "recent":   [dict(r) for r in recent],
+        }
+    except Exception as e:
+        logging.error(f"get_prediction_stats error: {e}")
+        return {"total": 0, "resolved": 0, "wins": 0, "losses": 0, "pending": 0, "win_rate": 0.0, "recent": []}
 
 # ============================================================
 # AUTO-BET ENGINE
@@ -189,9 +332,9 @@ def _autobet_loop():
                 time.sleep(3)
                 continue
 
-            # predict
-            history = fetch_recent_history(10)
-            color   = predict_color(history)
+            # predict — use latest Telegram channel signal
+            with _prediction_lock:
+                color = _latest_prediction.get("color") or "GREEN"
 
             # martingale
             if settings.get('martingale_on') and martingale_step > 1:
@@ -334,12 +477,15 @@ def api_status():
             "color":  result_color,
         })
 
-    prediction = predict_color(history)
+    with _prediction_lock:
+        prediction = dict(_latest_prediction)
 
     con   = get_db()
     stats = con.execute("SELECT * FROM stats WHERE id=1").fetchone()
     bets  = con.execute("SELECT * FROM bets ORDER BY id DESC LIMIT 20").fetchall()
     con.close()
+
+    pred_stats = get_prediction_stats()
 
     return jsonify({
         "logged_in":      True,
@@ -347,6 +493,7 @@ def api_status():
         "current_period": current_period,
         "countdown":      countdown,
         "prediction":     prediction,
+        "prediction_stats": pred_stats,
         "last_results":   last_results,
         "stats":          dict(stats) if stats else {},
         "bets":           [dict(b) for b in bets],
@@ -459,6 +606,14 @@ def api_stats_reset():
     con.close()
     return jsonify({"ok": True})
 
+@app.route('/api/prediction/stats')
+def api_prediction_stats():
+    with _prediction_lock:
+        latest = dict(_latest_prediction)
+    stats = get_prediction_stats()
+    stats["latest"] = latest
+    return jsonify(stats)
+
 @app.route('/api/browser/screenshot')
 def api_screenshot():
     """Return a base64 screenshot of the current browser page (debug)."""
@@ -480,5 +635,6 @@ def api_screenshot():
 
 if __name__ == '__main__':
     init_db()
+    threading.Thread(target=_prediction_thread_loop, daemon=True).start()
     port = int(os.environ.get('PORT', 5000))
     app.run(host='0.0.0.0', port=port, debug=False)

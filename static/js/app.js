@@ -106,11 +106,27 @@ async function refreshStatus() {
     $('period-display').textContent = d.current_period ? `#${d.current_period}` : '—';
     updateCountdown(d.countdown || 0);
 
-    // Prediction
-    const pred = (d.prediction || 'GREEN').toUpperCase();
+    // Prediction — from Telegram channel
+    const pred = d.prediction || {};
+    const predColor = (pred.color || '').toUpperCase();
     const predEl = $('pred-color');
-    predEl.textContent = pred === 'GREEN' ? '🟢 GREEN' : '🔴 RED';
-    predEl.className = 'pred-color ' + (pred === 'GREEN' ? 'pred-green' : 'pred-red');
+    if (predColor === 'RED' || predColor === 'GREEN') {
+      predEl.textContent = predColor === 'GREEN' ? '🟢 GREEN' : '🔴 RED';
+      predEl.className = 'pred-color ' + (predColor === 'GREEN' ? 'pred-green' : 'pred-red');
+    } else {
+      predEl.textContent = 'Waiting for signal...';
+      predEl.className = 'pred-color pred-waiting';
+    }
+    const metaEl = $('pred-meta');
+    if (pred.period) {
+      const t = pred.time ? new Date(pred.time).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'}) : '';
+      metaEl.textContent = `Period #${(pred.period||'').slice(-6)}${t ? ' · ' + t : ''}`;
+    } else {
+      metaEl.textContent = 'No signal yet from channel';
+    }
+
+    // Prediction stats
+    if (d.prediction_stats) updatePredictionStats(d.prediction_stats);
 
     // Recent results
     renderResults(d.last_results || []);
@@ -163,6 +179,42 @@ function renderResults(results) {
     dot.textContent = r.number !== undefined && r.number !== '' ? r.number : r.color?.[0]?.toUpperCase() || '?';
     row.appendChild(dot);
   });
+}
+
+// ---- Prediction Stats ----
+function updatePredictionStats(ps) {
+  $('ps-wins').textContent    = ps.wins    || 0;
+  $('ps-losses').textContent  = ps.losses  || 0;
+  $('ps-total').textContent   = ps.total   || 0;
+  $('ps-winrate').textContent = (ps.win_rate || 0).toFixed(1) + '%';
+  $('ps-pending').textContent = ps.pending || 0;
+
+  const latest = ps.latest || {};
+  $('ps-period').textContent = latest.period ? ('#' + String(latest.period).slice(-6)) : '—';
+
+  const pct = ps.resolved > 0 ? (ps.wins / ps.resolved * 100) : 0;
+  $('ps-wr-fill').style.width = pct + '%';
+  $('ps-wr-wins-label').textContent  = (ps.wins   || 0) + '✓';
+  $('ps-wr-losses-label').textContent = (ps.losses || 0) + '✗';
+
+  const list = $('pred-history-list');
+  if (ps.recent && ps.recent.length) {
+    list.innerHTML = ps.recent.map(r => {
+      const colTag = (r.predicted_color || '').toUpperCase() === 'RED'
+        ? `<span class="tag tag-red">🔴 RED</span>`
+        : `<span class="tag tag-green">🟢 GREEN</span>`;
+      let resultTag = `<span class="tag tag-pending">⏳</span>`;
+      if (r.won === 1)       resultTag = `<span class="tag tag-win">✅ WIN</span>`;
+      else if (r.won === 0)  resultTag = `<span class="tag tag-loss">❌ LOSS</span>`;
+      const periodShort = (r.period || '').slice(-6);
+      return `<div class="pred-row">
+        <span style="font-family:monospace;color:var(--muted);font-size:.76rem">#${periodShort}</span>
+        ${colTag}${resultTag}
+      </div>`;
+    }).join('');
+  } else {
+    list.innerHTML = '<div style="color:var(--muted);font-size:.85rem;padding:.5rem 0">No predictions yet from channel</div>';
+  }
 }
 
 // ---- Stats ----

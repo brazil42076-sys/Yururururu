@@ -35,25 +35,36 @@ _CHROMIUM_ARGS = [
 
 # ── selectors ──────────────────────────────────────────────────────────────────
 
+# dkwin9.com — confirmed selectors from live page inspection
 SEL_USERNAME = [
-    'input[placeholder*="user" i]', 'input[placeholder*="phone" i]',
-    'input[type="text"]', 'input[name="username"]', 'input[name="phone"]',
+    'input[name="userNumber"]',                        # phone login tab
+    'input[placeholder="Please enter the phone number"]',
+    'input[name="userEmail"]',                         # email login tab fallback
+    'input[placeholder*="phone" i]',
+    'input[placeholder*="email" i]',
+    'input[type="text"]',
 ]
 SEL_PASSWORD = [
-    'input[type="password"]', 'input[placeholder*="pass" i]',
-    'input[name="password"]',
+    'input[type="password"]',
+    'input[placeholder="Password"]',
+    'input[placeholder*="pass" i]',
 ]
 SEL_LOGIN_BTN = [
-    'button[type="submit"]', 'button:has-text("Login")',
-    'button:has-text("Log in")', 'button:has-text("Sign in")',
+    'button:has-text("Log in")',
+    'button:has-text("Login")',
+    'button[type="submit"]',
     '.login-btn', '.submit-btn',
 ]
+# dkwin9.com shows a dialog on first load with "Cancel" / "Contact customer service"
 SEL_DISCLAIMER = [
-    'button:has-text("Confirm")', 'button:has-text("I Agree")',
-    'button:has-text("Agree")', 'button:has-text("Accept")',
-    'button:has-text("OK")', 'button:has-text("确认")',
+    'button:has-text("Cancel")',                       # initial site dialog
+    'button:has-text("Confirm")',
+    'button:has-text("I Agree")', 'button:has-text("Agree")',
+    'button:has-text("Accept")',  'button:has-text("OK")',
+    'button:has-text("确认")',
     '.confirm-btn', '.agree-btn', '.popup-confirm', '.modal-confirm',
     '.van-dialog__confirm', '.van-button--danger',
+    '.dialogBtn',
 ]
 SEL_AMOUNT_INPUT = [
     'input[placeholder*="amount" i]', 'input[placeholder*="Amount" i]',
@@ -87,12 +98,15 @@ def _try_fill(page, selectors, value, timeout=5000):
     for sel in selectors:
         try:
             el = page.locator(sel).first
-            el.wait_for(state="visible", timeout=timeout)
-            el.triple_click()
-            el.fill(str(value))
+            el.wait_for(state="attached", timeout=timeout)
+            # force=True bypasses overlay/pointer-events blocking
+            el.fill(str(value), force=True, timeout=timeout)
+            # trigger Vue reactivity
+            el.dispatch_event("input")
+            el.dispatch_event("change")
             return True
-        except Exception:
-            pass
+        except Exception as ex:
+            log.debug(f"_try_fill {sel!r} failed: {ex}")
     return False
 
 def _try_text(page, selectors, timeout=2000):
@@ -108,13 +122,27 @@ def _try_text(page, selectors, timeout=2000):
 def _dismiss_popups(page, attempts=3):
     for _ in range(attempts):
         dismissed = False
+        # First, close ALL dialogBtn elements (catches icon-only close buttons)
+        try:
+            btns = page.locator('.dialogBtn').all()
+            for btn in btns:
+                try:
+                    if btn.is_visible():
+                        btn.click(timeout=1500)
+                        time.sleep(0.4)
+                        dismissed = True
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        # Then try named selectors
         for sel in SEL_DISCLAIMER:
             try:
                 els = page.locator(sel)
-                if els.count() > 0:
+                if els.count() > 0 and els.first.is_visible():
                     els.first.click(timeout=2000)
                     log.info(f"Dismissed popup via: {sel}")
-                    time.sleep(0.8)
+                    time.sleep(0.6)
                     dismissed = True
                     break
             except Exception:
@@ -221,20 +249,37 @@ class _BrowserThread(threading.Thread):
 
             log.info("Going to login page")
             page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=20000)
-            time.sleep(2)
+            time.sleep(3)
 
+            # dismiss any dialog that appears on page load (e.g. site notice popup)
+            _dismiss_popups(page, attempts=4)
+            time.sleep(1)
+
+            # fill phone number
+            log.info("Filling username field...")
             if not _try_fill(page, SEL_USERNAME, username, timeout=8000):
+                # dump what inputs exist for debugging
+                inputs = page.locator('input').all()
+                debug = [(i.get_attribute('name'), i.get_attribute('placeholder'), i.get_attribute('type')) for i in inputs]
+                log.error(f"Inputs found on page: {debug}")
                 return False, "Could not find username field"
+
+            # fill password
+            log.info("Filling password field...")
             if not _try_fill(page, SEL_PASSWORD, password, timeout=5000):
                 return False, "Could not find password field"
             time.sleep(0.5)
 
+            # click login button
+            log.info("Clicking login button...")
             if not _try_click(page, SEL_LOGIN_BTN, timeout=5000):
                 page.keyboard.press("Enter")
 
-            log.info("Login submitted, waiting...")
-            time.sleep(4)
-            _dismiss_popups(page)
+            log.info("Login submitted, waiting for navigation...")
+            time.sleep(5)
+
+            # dismiss any post-login popup (e.g. welcome / disclaimer)
+            _dismiss_popups(page, attempts=4)
 
             cur = page.url
             log.info(f"Post-login URL: {cur}")

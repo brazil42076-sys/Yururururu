@@ -5,6 +5,15 @@ WinGo Browser Automation — Playwright headless Chromium.
 Flask is multi-threaded; Playwright's sync_api is single-thread-bound.
 Solution: all browser work runs on ONE dedicated BrowserThread via a Queue.
 Flask routes call BrowserSession methods which submit tasks and block for results.
+
+Confirmed navigation flow (from live page inspection):
+  1. Login at dkwin9.com/#/login
+  2. Dismiss popups (.dialogBtn, button:has-text("Confirm"))
+  3. Click Lottery tab  → .fun-tab-item__label:has-text("Lottery")
+  4. Click WinGo card   → img[src*="lotterycategory"]:first
+  5. Click 1 Min tab   → .timer-card:has-text("WinGo 1 Min")
+  6. Place bet         → .Betting__C-head-green / .Betting__C-head-red
+  7. Confirm dialog    → button.bet-amount (text: "Total amount ৳X.XX")
 """
 
 import os
@@ -16,11 +25,9 @@ from playwright.sync_api import sync_playwright
 
 log = logging.getLogger(__name__)
 
-GAME_URL  = "https://dkwin9.com/#/saasLottery/WinGo?gameCode=WinGo_1M&lottery=WinGo"
 LOGIN_URL = "https://dkwin9.com/#/login"
-HOME_URL  = "https://dkwin9.com"
 
-# Nix-managed system Chromium (no missing shared-lib issues)
+# Nix-managed system Chromium (avoids missing shared-lib issues with Playwright's bundled one)
 _CHROMIUM_PATH = "/nix/store/qa9cnw4v5xkxyip6mb9kxqfq1z4x2dx1-chromium-138.0.7204.100/bin/chromium"
 if not os.path.isfile(_CHROMIUM_PATH):
     import shutil
@@ -33,99 +40,15 @@ _CHROMIUM_ARGS = [
     "--disable-blink-features=AutomationControlled",
 ]
 
-# ── selectors ──────────────────────────────────────────────────────────────────
-
-# dkwin9.com — confirmed selectors from live page inspection
-SEL_USERNAME = [
-    'input[name="userNumber"]',                        # phone login tab
-    'input[placeholder="Please enter the phone number"]',
-    'input[name="userEmail"]',                         # email login tab fallback
-    'input[placeholder*="phone" i]',
-    'input[placeholder*="email" i]',
-    'input[type="text"]',
-]
-SEL_PASSWORD = [
-    'input[type="password"]',
-    'input[placeholder="Password"]',
-    'input[placeholder*="pass" i]',
-]
-SEL_LOGIN_BTN = [
-    'button:has-text("Log in")',
-    'button:has-text("Login")',
-    'button[type="submit"]',
-    '.login-btn', '.submit-btn',
-]
-# dkwin9.com shows a dialog on first load with "Cancel" / "Contact customer service"
-SEL_DISCLAIMER = [
-    'button:has-text("Cancel")',                       # initial site dialog
-    'button:has-text("Confirm")',
-    'button:has-text("I Agree")', 'button:has-text("Agree")',
-    'button:has-text("Accept")',  'button:has-text("OK")',
-    'button:has-text("确认")',
-    '.confirm-btn', '.agree-btn', '.popup-confirm', '.modal-confirm',
-    '.van-dialog__confirm', '.van-button--danger',
-    '.dialogBtn',
-]
-SEL_AMOUNT_INPUT = [
-    'input[placeholder*="amount" i]', 'input[placeholder*="Amount" i]',
-    '.bet-input input', '.amount-input input',
-    'input[type="number"]', '.van-field__control',
-]
-SEL_BET_CONFIRM = [
-    'button:has-text("Confirm")', 'button:has-text("Place Bet")',
-    'button:has-text("Bet")', 'button:has-text("OK")',
-    '.bet-confirm', '.confirm-bet', '.van-dialog__confirm', '.submit-btn',
-]
-SEL_BALANCE = [
-    '.balance', '.wallet-balance', '[class*="balance"]',
-    '[class*="wallet"]', '.user-money', '.user-balance',
-]
 
 # ── helpers ────────────────────────────────────────────────────────────────────
 
-def _try_click(page, selectors, timeout=3000):
-    for sel in selectors:
-        try:
-            el = page.locator(sel).first
-            el.wait_for(state="visible", timeout=timeout)
-            el.click()
-            return True
-        except Exception:
-            pass
-    return False
-
-def _try_fill(page, selectors, value, timeout=5000):
-    for sel in selectors:
-        try:
-            el = page.locator(sel).first
-            el.wait_for(state="attached", timeout=timeout)
-            # force=True bypasses overlay/pointer-events blocking
-            el.fill(str(value), force=True, timeout=timeout)
-            # trigger Vue reactivity
-            el.dispatch_event("input")
-            el.dispatch_event("change")
-            return True
-        except Exception as ex:
-            log.debug(f"_try_fill {sel!r} failed: {ex}")
-    return False
-
-def _try_text(page, selectors, timeout=2000):
-    for sel in selectors:
-        try:
-            el = page.locator(sel).first
-            el.wait_for(state="visible", timeout=timeout)
-            return el.inner_text().strip()
-        except Exception:
-            pass
-    return None
-
 def _dismiss_popups(page, attempts=3):
+    """Close all floating dialogs/overlays on dkwin9.com."""
     for _ in range(attempts):
         dismissed = False
-        # First, close ALL dialogBtn elements (catches icon-only close buttons)
         try:
-            btns = page.locator('.dialogBtn').all()
-            for btn in btns:
+            for btn in page.locator('.dialogBtn').all():
                 try:
                     if btn.is_visible():
                         btn.click(timeout=1500)
@@ -135,20 +58,89 @@ def _dismiss_popups(page, attempts=3):
                     pass
         except Exception:
             pass
-        # Then try named selectors
-        for sel in SEL_DISCLAIMER:
+        for sel in ['button:has-text("Confirm")', 'button:has-text("Cancel")',
+                    'button:has-text("I Agree")', 'button:has-text("OK")']:
             try:
-                els = page.locator(sel)
-                if els.count() > 0 and els.first.is_visible():
-                    els.first.click(timeout=2000)
-                    log.info(f"Dismissed popup via: {sel}")
-                    time.sleep(0.6)
+                el = page.locator(sel)
+                if el.count() > 0 and el.first.is_visible():
+                    el.first.click(timeout=1500)
+                    time.sleep(0.5)
                     dismissed = True
                     break
             except Exception:
                 pass
         if not dismissed:
             break
+
+
+def _navigate_to_wingo_1min(page):
+    """
+    From the dkwin9.com home page (post-login), navigate to WinGo 1 Min game.
+    Steps confirmed by live page inspection:
+      1. Click "Lottery" category tab
+      2. Click first lotterycategory game card image (WinGo)
+      3. Click "WinGo 1 Min" time-period tab
+    Returns True on success.
+    """
+    # Step 1 — click Lottery category tab
+    log.info("Step 1: clicking Lottery tab")
+    lottery_clicked = False
+    try:
+        tabs = page.locator('.fun-tab-item__label').all()
+        for t in tabs:
+            try:
+                if 'Lottery' in t.inner_text():
+                    t.click(timeout=3000)
+                    lottery_clicked = True
+                    break
+            except Exception:
+                pass
+    except Exception:
+        pass
+    if not lottery_clicked:
+        log.warning("Lottery tab not found, trying fallback selectors")
+        for sel in ['.tab_item:has-text("Lottery")', 'text=Lottery']:
+            try:
+                page.locator(sel).first.click(timeout=3000)
+                lottery_clicked = True
+                break
+            except Exception:
+                pass
+    time.sleep(3)
+
+    # Step 2 — click WinGo game card (first lotterycategory image)
+    log.info("Step 2: clicking WinGo game card")
+    wingo_clicked = False
+    try:
+        imgs = page.locator('img[src*="lotterycategory"]').all()
+        if imgs:
+            imgs[0].click(timeout=5000)
+            wingo_clicked = True
+            log.info(f"Clicked lotterycategory image (found {len(imgs)} cards)")
+    except Exception as e:
+        log.warning(f"WinGo image click failed: {e}")
+    if not wingo_clicked:
+        log.error("Could not find WinGo game card")
+        return False
+    time.sleep(4)
+
+    # Step 3 — click "WinGo 1 Min" time-period tab
+    log.info("Step 3: clicking WinGo 1 Min tab")
+    min1_clicked = False
+    for sel in ['.timer-card:has-text("WinGo 1 Min")', 'text=WinGo 1 Min', '.card-title:has-text("WinGo 1 Min")']:
+        try:
+            el = page.locator(sel).first
+            if el.is_visible():
+                el.click(timeout=3000)
+                min1_clicked = True
+                log.info(f"Clicked 1 Min tab via: {sel}")
+                break
+        except Exception:
+            pass
+    time.sleep(3)
+    log.info(f"WinGo navigation complete — 1Min clicked={min1_clicked}, URL: {page.url}")
+    return True
+
 
 # ── dedicated browser thread ───────────────────────────────────────────────────
 
@@ -168,6 +160,7 @@ class _BrowserThread(threading.Thread):
         self._page = None
         self._logged_in = False
         self._username = None
+        self._on_game_page = False
         self.start()
 
     # ── internal run loop ──────────────────────────────────────────────────────
@@ -223,6 +216,7 @@ class _BrowserThread(threading.Thread):
 
     def _cleanup(self):
         self._logged_in = False
+        self._on_game_page = False
         for obj, method in [
             (self._page, "close"), (self._context, "close"),
             (self._browser, "close"), (self._pw, "stop"),
@@ -242,74 +236,116 @@ class _BrowserThread(threading.Thread):
             self._ensure_browser()
             page = self._page
 
-            log.info(f"Navigating to {HOME_URL}")
-            page.goto(HOME_URL, wait_until="domcontentloaded", timeout=30000)
-            time.sleep(2)
-            _dismiss_popups(page)
-
-            log.info("Going to login page")
-            page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=20000)
+            log.info("Navigating to login page")
+            page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
             time.sleep(3)
-
-            # dismiss any dialog that appears on page load (e.g. site notice popup)
             _dismiss_popups(page, attempts=4)
             time.sleep(1)
 
-            # fill phone number
-            log.info("Filling username field...")
-            if not _try_fill(page, SEL_USERNAME, username, timeout=8000):
-                # dump what inputs exist for debugging
-                inputs = page.locator('input').all()
-                debug = [(i.get_attribute('name'), i.get_attribute('placeholder'), i.get_attribute('type')) for i in inputs]
-                log.error(f"Inputs found on page: {debug}")
+            # Fill phone number
+            log.info("Filling username...")
+            un_filled = False
+            for sel in ['input[name="userNumber"]',
+                        'input[placeholder*="phone" i]',
+                        'input[type="text"]']:
+                try:
+                    el = page.locator(sel).first
+                    el.wait_for(state="attached", timeout=5000)
+                    el.fill(str(username), force=True)
+                    el.dispatch_event("input")
+                    el.dispatch_event("change")
+                    un_filled = True
+                    log.info(f"Username filled via: {sel}")
+                    break
+                except Exception as e:
+                    log.debug(f"Username sel {sel!r} failed: {e}")
+            if not un_filled:
+                inputs = [(i.get_attribute('name'), i.get_attribute('type'))
+                          for i in page.locator('input').all()]
+                log.error(f"All inputs on page: {inputs}")
                 return False, "Could not find username field"
 
-            # fill password
-            log.info("Filling password field...")
-            if not _try_fill(page, SEL_PASSWORD, password, timeout=5000):
+            # Fill password
+            log.info("Filling password...")
+            pw_filled = False
+            for sel in ['input[type="password"]', 'input[placeholder*="pass" i]']:
+                try:
+                    el = page.locator(sel).first
+                    el.wait_for(state="attached", timeout=5000)
+                    el.fill(str(password), force=True)
+                    el.dispatch_event("input")
+                    el.dispatch_event("change")
+                    pw_filled = True
+                    break
+                except Exception:
+                    pass
+            if not pw_filled:
                 return False, "Could not find password field"
             time.sleep(0.5)
 
-            # click login button
-            log.info("Clicking login button...")
-            if not _try_click(page, SEL_LOGIN_BTN, timeout=5000):
+            # Click login button
+            log.info("Clicking login...")
+            login_clicked = False
+            for sel in ['button:has-text("Log in")', 'button:has-text("Login")',
+                        'button[type="submit"]']:
+                try:
+                    page.locator(sel).first.click(timeout=5000)
+                    login_clicked = True
+                    break
+                except Exception:
+                    pass
+            if not login_clicked:
                 page.keyboard.press("Enter")
 
-            log.info("Login submitted, waiting for navigation...")
-            time.sleep(5)
-
-            # dismiss any post-login popup (e.g. welcome / disclaimer)
+            log.info("Waiting for post-login navigation...")
+            time.sleep(6)
             _dismiss_popups(page, attempts=4)
 
             cur = page.url
             log.info(f"Post-login URL: {cur}")
             if "login" in cur.lower():
-                return False, "Login failed — still on login page (wrong credentials?)"
+                return False, "Login failed — still on login page"
 
             self._logged_in = True
             self._username = username
+            self._on_game_page = False
             log.info(f"Logged in as {username}")
+
+            # Immediately navigate to WinGo game
+            log.info("Navigating to WinGo 1 Min game...")
+            try:
+                page.wait_for_load_state("networkidle", timeout=10000)
+            except Exception:
+                pass
+            time.sleep(2)
+            self._on_game_page = _navigate_to_wingo_1min(page)
+            log.info(f"Game navigation result: {self._on_game_page}")
+
             return True, None
 
         try:
-            return self._submit(_do, timeout=90)
+            return self._submit(_do, timeout=120)
         except Exception as e:
             return False, str(e)
 
     def navigate_to_game(self):
+        """Navigate (or re-navigate) to WinGo 1 Min from wherever we are."""
         def _do():
             if not self._logged_in:
                 return False
             self._ensure_browser()
-            log.info(f"Navigating to game: {GAME_URL}")
-            self._page.goto(GAME_URL, wait_until="domcontentloaded", timeout=30000)
+            page = self._page
+
+            # Go back to home first so the Lottery tab is accessible
+            page.goto("https://dkwin9.com/#/", wait_until="domcontentloaded", timeout=20000)
             time.sleep(3)
-            _dismiss_popups(self._page)
-            log.info(f"Game page URL: {self._page.url}")
-            return True
+            _dismiss_popups(page, attempts=2)
+
+            self._on_game_page = _navigate_to_wingo_1min(page)
+            return self._on_game_page
 
         try:
-            return self._submit(_do, timeout=60)
+            return self._submit(_do, timeout=90)
         except Exception as e:
             log.error(f"navigate_to_game: {e}")
             return False
@@ -322,62 +358,111 @@ class _BrowserThread(threading.Thread):
             page = self._page
             color_up = color.upper()
 
-            # re-navigate if not on game page
-            if "WinGo" not in page.url and "saasLottery" not in page.url:
-                page.goto(GAME_URL, wait_until="domcontentloaded", timeout=20000)
-                time.sleep(3)
+            # Ensure we're on the game page
+            if not self._on_game_page:
+                log.info("Not on game page, navigating...")
+                self._on_game_page = _navigate_to_wingo_1min(page)
+                if not self._on_game_page:
+                    return False, "Could not navigate to WinGo game"
 
-            _dismiss_popups(page, attempts=2)
+            _dismiss_popups(page, attempts=1)
 
-            # click color button
-            label = "Red" if color_up == "RED" else "Green"
-            alt   = "红" if color_up == "RED" else "绿"
-            strategies = [
-                f'button:has-text("{label}")', f'button:has-text("{alt}")',
-                f'div[class*="bet"]:has-text("{label}")',
-                f'div[class*="color"]:has-text("{label}")',
-                f'[class*="{label.lower()}"]', f'.bet-{label.lower()}',
-                f'.color-{label.lower()}', f'.{label.lower()}-btn',
-                f'[data-color="{label.lower()}"]',
-            ]
-            clicked = False
-            for sel in strategies:
+            # Click Green or Red button (confirmed selectors from live inspection)
+            if color_up == "GREEN":
+                btn_sel = ".Betting__C-head-green"
+            elif color_up == "RED":
+                btn_sel = ".Betting__C-head-red"
+            elif color_up == "VIOLET":
+                btn_sel = ".Betting__C-head-violet"
+            else:
+                return False, f"Unknown color: {color}"
+
+            log.info(f"Clicking {color_up} button: {btn_sel}")
+            try:
+                btn = page.locator(btn_sel).first
+                btn.wait_for(state="visible", timeout=8000)
+                btn.click(timeout=5000)
+            except Exception as e:
+                # Save debug screenshot
                 try:
-                    els = page.locator(sel)
-                    for i in range(els.count()):
-                        el = els.nth(i)
-                        if el.is_visible():
-                            el.click(timeout=3000)
-                            clicked = True
-                            break
-                    if clicked:
+                    page.screenshot(path="/tmp/wingo_debug.png")
+                except Exception:
+                    pass
+                log.error(f"Color button click failed: {e}")
+                # Re-navigate and try once more
+                log.info("Re-navigating to game and retrying...")
+                page.goto("https://dkwin9.com/#/", wait_until="domcontentloaded", timeout=20000)
+                time.sleep(2)
+                self._on_game_page = _navigate_to_wingo_1min(page)
+                try:
+                    page.locator(btn_sel).first.click(timeout=5000)
+                except Exception as e2:
+                    return False, f"Could not click {color_up} button: {e2}"
+
+            log.info(f"Clicked {color_up} button, waiting for bet dialog...")
+            time.sleep(1.5)
+
+            # The bet dialog (van-popup--bottom) should now be open.
+            # Set the quantity input to our desired amount
+            # The dialog uses input[type="number"] for quantity
+            try:
+                qty_input = page.locator('.van-popup--bottom input[type="number"]').first
+                qty_input.wait_for(state="visible", timeout=5000)
+                qty_input.fill(str(int(amount)), force=True)
+                qty_input.dispatch_event("input")
+                qty_input.dispatch_event("change")
+                log.info(f"Set quantity to {int(amount)}")
+            except Exception as e:
+                log.warning(f"Could not set amount input: {e}")
+                # Try generic input
+                try:
+                    inp = page.locator('input[type="number"]').first
+                    inp.fill(str(int(amount)), force=True)
+                    inp.dispatch_event("input")
+                except Exception:
+                    pass
+
+            time.sleep(0.5)
+
+            # Check and click the "I agree Pre-sale rules" checkbox if not already checked
+            try:
+                checkbox = page.locator('.van-popup--bottom .van-checkbox').first
+                if checkbox.is_visible():
+                    # Check if already checked by looking for checked state class
+                    checked = page.evaluate("""() => {
+                        let cb = document.querySelector('.van-popup--bottom .van-checkbox__icon');
+                        return cb ? cb.classList.contains('van-checkbox__icon--checked') : false;
+                    }""")
+                    if not checked:
+                        checkbox.click(timeout=3000)
+                        log.info("Checked pre-sale rules agreement")
+                        time.sleep(0.5)
+            except Exception as e:
+                log.debug(f"Checkbox handling: {e}")
+
+            # Click confirm button — "button.bet-amount" contains "Total amount ৳X.XX"
+            log.info("Clicking confirm/Total amount button...")
+            confirmed = False
+            for sel in ['button.bet-amount', '.van-popup--bottom button.bet-amount',
+                        '.bet-amount', 'button:has-text("Total amount")']:
+                try:
+                    btn = page.locator(sel).first
+                    if btn.is_visible():
+                        btn.click(timeout=5000)
+                        confirmed = True
+                        log.info(f"Confirmed bet via: {sel}")
                         break
                 except Exception:
                     pass
 
-            if not clicked:
-                # save debug screenshot
-                try:
-                    page.screenshot(path="/tmp/wingo_debug.png")
-                    log.warning("Debug screenshot saved to /tmp/wingo_debug.png")
-                except Exception:
-                    pass
-                return False, f"Could not find {color_up} button"
-
-            log.info(f"Clicked {color_up} button")
-            time.sleep(0.8)
-            _dismiss_popups(page, attempts=1)
-
-            _try_fill(page, SEL_AMOUNT_INPUT, amount, timeout=5000)
-            time.sleep(0.5)
-
-            if not _try_click(page, SEL_BET_CONFIRM, timeout=5000):
+            if not confirmed:
+                log.warning("Could not find confirm button, trying keyboard Enter")
                 page.keyboard.press("Enter")
 
-            time.sleep(1)
+            time.sleep(1.5)
             _dismiss_popups(page, attempts=2)
 
-            log.info(f"Bet placed: {color_up} {amount}")
+            log.info(f"Bet placed: {color_up} amount={amount}")
             return True, f"{color_up} bet of {amount} placed"
 
         try:
@@ -389,11 +474,37 @@ class _BrowserThread(threading.Thread):
         def _do():
             if not self._logged_in or not self._page:
                 return None
-            txt = _try_text(self._page, SEL_BALANCE, timeout=3000)
-            if txt:
-                num = "".join(c for c in txt if c.isdigit() or c == ".")
-                if num:
+            page = self._page
+            # Confirmed selector from live inspection: .Wallet__C-balance-l1 child DIV
+            try:
+                # The balance is a child div (no class) inside .Wallet__C-balance-l1
+                el = page.locator('.Wallet__C-balance-l1').first
+                txt = el.inner_text().strip()
+                # Extract ৳X.XX or just X.XX
+                for line in txt.split('\n'):
+                    line = line.strip()
+                    if line.startswith('৳') or line.replace('.', '').replace(',', '').isdigit():
+                        num = line.replace('৳', '').replace(',', '').strip()
+                        if num:
+                            return float(num)
+            except Exception:
+                pass
+            # Fallback: look for any element with ৳ prefix and small text
+            try:
+                txt = page.evaluate("""() => {
+                    let els = document.querySelectorAll('.Wallet__C *');
+                    for (let el of els) {
+                        let txt = (el.innerText||'').trim();
+                        if (txt.startsWith('৳') && el.children.length === 0)
+                            return txt;
+                    }
+                    return null;
+                }""")
+                if txt:
+                    num = txt.replace('৳', '').replace(',', '').strip()
                     return float(num)
+            except Exception:
+                pass
             return None
 
         try:
@@ -416,7 +527,7 @@ class _BrowserThread(threading.Thread):
 
     def close(self):
         rq = queue.Queue()
-        self._q.put((None, rq))          # shutdown signal
+        self._q.put((None, rq))
         rq.get(timeout=15)
         self._logged_in = False
 

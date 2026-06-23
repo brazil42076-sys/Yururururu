@@ -297,6 +297,32 @@ $('reset-stats-btn').addEventListener('click', async () => {
   refreshStatus();
 });
 
+// ---- Browser Screenshot ----
+$('screenshot-btn').addEventListener('click', async () => {
+  const img = $('screenshot-img');
+  const placeholder = $('screenshot-placeholder');
+  $('screenshot-btn').textContent = 'Loading...';
+  $('screenshot-btn').disabled = true;
+  try {
+    const res = await fetch('/api/browser/screenshot');
+    const d = await res.json();
+    if (d.ok) {
+      img.src = d.image;
+      img.style.display = 'block';
+      placeholder.style.display = 'none';
+    } else {
+      placeholder.textContent = d.error || 'Could not take screenshot';
+      placeholder.style.display = 'block';
+      img.style.display = 'none';
+    }
+  } catch(e) {
+    placeholder.textContent = 'Network error';
+  } finally {
+    $('screenshot-btn').textContent = 'Refresh View';
+    $('screenshot-btn').disabled = false;
+  }
+});
+
 // ---- Init ----
 // If already logged in (server-side session), show dashboard
 (async () => {

@@ -1,43 +1,33 @@
 #!/usr/bin/env python3
 """
-WINGO AUTO-BET WEBSITE - dkwin9.com
-Flask web dashboard for WinGo color prediction auto-betting.
+WINGO AUTO-BET WEBSITE
+Flask web dashboard — uses headless Chromium (Playwright) to log into
+dkwin9.com, confirm the disclaimer, and place Red/Green bets directly
+on the game page.
 """
 
-import re
 import time
 import json
-import hashlib
-import uuid
 import logging
-import requests
 import threading
 import sqlite3
 import os
-import random as rnd
+import requests
 from datetime import datetime, timedelta
-from flask import Flask, render_template, request, jsonify, session
+from flask import Flask, render_template, request, jsonify
+
+import browser_bot as bb
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
 app = Flask(__name__)
 app.secret_key = os.urandom(24)
 
-# ============================================================
-# CONFIG
-# ============================================================
-
-LOGIN_URL   = 'https://api.dkwinapi.com/api/webapi/Login'
-BET_URL     = 'https://api.ar-lottery01.com/api/Lottery/WinGoBet'
-BALANCE_URL = 'https://api.dkwinapi.com/api/webapi/GetARGameAndPlatWallets'
-CURRENT_URL = 'https://draw.ar-lottery01.com/WinGo/WinGo_1M.json'
 HISTORY_URL = 'https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.json'
-PERIOD_URL  = 'https://api.dkwinapi.com/api/webapi/GetGameIssue'
-
-DEVICE_ID = 'd34d7b53b3c0fa7a166abe792cbdbbd5'
+CURRENT_URL = 'https://draw.ar-lottery01.com/WinGo/WinGo_1M.json'
 
 # ============================================================
-# DATABASE SETUP
+# DATABASE
 # ============================================================
 
 def get_db():
@@ -76,8 +66,7 @@ def init_db():
     cur.execute("""
         CREATE TABLE IF NOT EXISTS sessions (
             id INTEGER PRIMARY KEY CHECK (id=1),
-            username TEXT, password TEXT, token TEXT,
-            token_expiry TEXT, lottery_token TEXT, login_time TEXT
+            username TEXT, password TEXT
         )""")
     for tbl in ['stats', 'settings', 'sessions']:
         cur.execute(f"INSERT OR IGNORE INTO {tbl} (id) VALUES (1)")
@@ -86,131 +75,36 @@ def init_db():
     con.close()
 
 # ============================================================
-# SIGNING  (dkwinapi.com uses MD5 + UUID hex random)
+# SETTINGS / STATS HELPERS
 # ============================================================
 
-_SIG_EXCLUDE = {"signature", "track", "xosoBettingData"}
-
-def _make_random_uuid():
-    return uuid.uuid4().hex
-
-def _make_random_12():
-    return rnd.randint(10**11, 10**12 - 1)
-
-def _sign(payload_dict):
-    sorted_keys = sorted(payload_dict.keys())
-    filtered = {}
-    for k in sorted_keys:
-        v = payload_dict[k]
-        if v is None or v == "" or isinstance(v, (dict, list)):
-            continue
-        if k in _SIG_EXCLUDE:
-            continue
-        filtered[k] = v
-    raw = json.dumps(filtered, separators=(',', ':'))
-    return hashlib.md5(raw.encode()).hexdigest().upper()
-
-def _signed(base, use_12=False):
-    base["random"] = _make_random_12() if use_12 else _make_random_uuid()
-    base["signature"] = _sign(base)
-    base["timestamp"] = int(time.time())
-    return base
-
-# ============================================================
-# HEADERS
-# ============================================================
-
-def _headers(token="", origin="https://dkwin9.com"):
-    return {
-        "accept": "application/json, text/plain, */*",
-        "ar-origin": origin,
-        "authorization": f"Bearer {token}" if token else "",
-        "content-type": "application/json;charset=UTF-8",
-        "origin": origin,
-        "referer": f"{origin}/",
-        "user-agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36",
-    }
-
-def _lottery_headers(token):
-    return {**_headers(token), "ar-origin": "https://dkwin9.com"}
-
-# ============================================================
-# SESSION DB HELPERS
-# ============================================================
-
-def get_session_db():
+def _get_settings():
     con = get_db()
-    row = con.execute("SELECT * FROM sessions WHERE id=1").fetchone()
+    row = con.execute("SELECT * FROM settings WHERE id=1").fetchone()
     con.close()
     return dict(row) if row else {}
 
-def save_session_db(username, password, token, token_expiry, lottery_token=None):
+def _save_bet_db(period, bet_type, amount, result, win, balance):
     con = get_db()
     con.execute(
-        "UPDATE sessions SET username=?,password=?,token=?,token_expiry=?,lottery_token=?,login_time=? WHERE id=1",
-        (username, password, token, token_expiry, lottery_token, datetime.now().isoformat())
+        "INSERT INTO bets (period,bet_type,amount,result,win,balance,created_at) VALUES (?,?,?,?,?,?,?)",
+        (period, bet_type, amount, result, win, balance, datetime.now().isoformat())
     )
-    con.commit(); con.close()
-
-def clear_session_db():
-    con = get_db()
-    con.execute("UPDATE sessions SET username=NULL,password=NULL,token=NULL,token_expiry=NULL,lottery_token=NULL,login_time=NULL WHERE id=1")
-    con.commit(); con.close()
-
-# ============================================================
-# AUTH / TOKEN
-# ============================================================
-
-def do_login(username, password):
-    payload = {
-        "username": username, "pwd": password,
-        "phonetype": 1, "logintype": "mobile",
-        "packId": "", "deviceId": DEVICE_ID,
-        "pixelId": "", "fbcId": "", "fbc": "", "fbp": "", "adId": "",
-        "language": 0,
-    }
-    _signed(payload)
-    try:
-        r = requests.post(LOGIN_URL, json=payload, headers=_headers(), timeout=15)
-        if r.status_code != 200:
-            return None, None, f"HTTP {r.status_code}"
-        data = r.json()
-        inner = data.get('data') or {}
-        token = (data.get('token') or data.get('accessToken')
-                 or inner.get('token') or inner.get('accessToken'))
-        lottery_token = None
-        lottery_url = inner.get('lotteryLoginUrl', '')
-        if lottery_url and 'Token=' in lottery_url:
-            try:
-                lottery_token = lottery_url.split('Token=', 1)[1].split('&')[0]
-            except Exception:
-                pass
-        if not token:
-            return None, None, data.get('msg', 'Login failed')
-        return token, lottery_token, None
-    except Exception as e:
-        return None, None, str(e)
-
-def refresh_token_if_needed():
-    sess = get_session_db()
-    if not sess.get('username') or not sess.get('password'):
-        return sess.get('token'), sess.get('lottery_token')
-    expiry = sess.get('token_expiry')
-    if expiry:
-        try:
-            if datetime.now() < datetime.fromisoformat(expiry) - timedelta(minutes=5):
-                return sess['token'], sess.get('lottery_token')
-        except Exception:
-            pass
-    token, lottery_token, err = do_login(sess['username'], sess['password'])
-    if token:
-        expiry = (datetime.now() + timedelta(hours=2)).isoformat()
-        save_session_db(sess['username'], sess['password'], token, expiry, lottery_token)
-        return token, lottery_token
-    return None, None
+    today = datetime.now().date().isoformat()
+    last = con.execute("SELECT last_reset FROM stats WHERE id=1").fetchone()[0]
+    if last != today:
+        con.execute("UPDATE stats SET today_wins=0,today_losses=0,today_profit=0,last_reset=? WHERE id=1", (today,))
+    if win:
+        con.execute("UPDATE stats SET wins=wins+1,total=total+1,today_wins=today_wins+1,"
+                    "profit=profit+?,today_profit=today_profit+?,balance=? WHERE id=1", (amount, amount, balance))
+    else:
+        con.execute("UPDATE stats SET losses=losses+1,total=total+1,today_losses=today_losses+1,"
+                    "profit=profit-?,today_profit=today_profit-?,balance=? WHERE id=1", (amount, amount, balance))
+    con.commit()
+    con.close()
 
 # ============================================================
-# GAME DATA
+# GAME DATA (public JSON — no auth needed)
 # ============================================================
 
 def fetch_current_round():
@@ -233,101 +127,31 @@ def fetch_recent_history(count=20):
         pass
     return []
 
-def get_balance(token):
-    try:
-        payload = _signed({"language": 0})
-        r = requests.post(BALANCE_URL, json=payload, headers=_headers(token), timeout=10)
-        if r.status_code == 200:
-            wallets = r.json().get('data', {}).get('thidGameBalanceList', [])
-            result = {"lottery": 0.0, "argame": 0.0}
-            for w in wallets:
-                code = (w.get('vendorCode') or '').upper()
-                bal = float(w.get('balance', 0))
-                if code == 'LOTTERY': result['lottery'] = bal
-                elif code == 'ARGAME': result['argame'] = bal
-            result['total'] = result['lottery'] + result['argame']
-            return result
-    except Exception:
-        pass
-    return None
-
-def place_bet(lottery_token, period, bet_type, amount):
-    bet_content = "Color_Red" if bet_type.upper() == "RED" else "Color_Green"
-    payload = {
-        "gameCode": "WinGo_1M",
-        "issueNumber": str(period),
-        "amount": amount,
-        "betMultiple": 1,
-        "betContent": bet_content,
-        "language": 0,
-    }
-    payload["random"] = _make_random_12()
-    payload["signature"] = _sign(payload)
-    payload["timestamp"] = int(time.time())
-    try:
-        r = requests.post(BET_URL, json=payload, headers=_lottery_headers(lottery_token), timeout=15)
-        if r.status_code == 200:
-            return r.json()
-        return {"code": r.status_code, "msg": f"HTTP {r.status_code}"}
-    except Exception as e:
-        return {"code": -1, "msg": str(e)}
-
-# ============================================================
-# PREDICTION  (same logic as bot)
-# ============================================================
-
 def predict_color(history):
     if not history:
         return "GREEN"
-    red_count = sum(1 for h in history[:5] if 'red' in (h.get('color') or h.get('colour') or '').lower())
+    red_count = sum(1 for h in history[:5]
+                    if 'red' in (h.get('color') or h.get('colour') or '').lower())
     return "RED" if red_count >= 3 else "GREEN"
-
-def get_colour_from_number(num):
-    try:
-        n = int(num) % 10
-        if n in (1, 3, 7, 9): return "GREEN"
-        if n in (2, 4, 6, 8): return "RED"
-        if n == 0: return "RED"    # violet+red
-        if n == 5: return "GREEN"  # violet+green
-    except Exception:
-        pass
-    return None
 
 # ============================================================
 # AUTO-BET ENGINE
 # ============================================================
 
 _autobet_thread = None
-_autobet_stop = threading.Event()
-_autobet_lock = threading.Lock()
-
-def _get_settings():
-    con = get_db()
-    row = con.execute("SELECT * FROM settings WHERE id=1").fetchone()
-    con.close()
-    return dict(row) if row else {}
-
-def _save_bet_db(period, bet_type, amount, result, win, balance):
-    con = get_db()
-    con.execute(
-        "INSERT INTO bets (period,bet_type,amount,result,win,balance,created_at) VALUES (?,?,?,?,?,?,?)",
-        (period, bet_type, amount, result, win, balance, datetime.now().isoformat())
-    )
-    today = datetime.now().date().isoformat()
-    last = con.execute("SELECT last_reset FROM stats WHERE id=1").fetchone()[0]
-    if last != today:
-        con.execute("UPDATE stats SET today_wins=0,today_losses=0,today_profit=0,last_reset=? WHERE id=1", (today,))
-    if win:
-        con.execute("UPDATE stats SET wins=wins+1,total=total+1,today_wins=today_wins+1,profit=profit+?,today_profit=today_profit+?,balance=? WHERE id=1", (amount, amount, balance))
-    else:
-        con.execute("UPDATE stats SET losses=losses+1,total=total+1,today_losses=today_losses+1,profit=profit-?,today_profit=today_profit-?,balance=? WHERE id=1", (amount, amount, balance))
-    con.commit(); con.close()
+_autobet_stop   = threading.Event()
+_autobet_lock   = threading.Lock()
 
 def _autobet_loop():
-    logging.info("Auto-bet loop started")
-    last_period = None
+    logging.info("Auto-bet loop started (browser mode)")
+    session = bb.get_session()
+    last_period    = None
     martingale_step = 1
-    base_amount = None
+    base_amount    = None
+
+    # navigate to game page first
+    session.navigate_to_game()
+    time.sleep(2)
 
     while not _autobet_stop.is_set():
         try:
@@ -335,29 +159,27 @@ def _autobet_loop():
             if not settings.get('bot_running'):
                 break
 
-            main_token, lottery_token = refresh_token_if_needed()
-            if not main_token or not lottery_token:
-                time.sleep(5)
-                continue
+            if not session.is_logged_in:
+                logging.warning("Auto-bet: browser not logged in, stopping")
+                break
 
             if base_amount is None:
                 base_amount = float(settings.get('bet_amount', 10))
 
-            # Get current round
+            # get round data from public API (fast, no auth)
             rnd_data = fetch_current_round()
             if not rnd_data:
                 time.sleep(3)
                 continue
 
-            current = rnd_data.get('current', {})
-            nxt = rnd_data.get('next', {})
-            period = nxt.get('issueNumber') or current.get('issueNumber')
+            nxt    = rnd_data.get('next', {})
+            period = nxt.get('issueNumber') or rnd_data.get('current', {}).get('issueNumber')
 
             if not period or period == last_period:
                 time.sleep(2)
                 continue
 
-            # Wait for good betting window (not too late in minute)
+            # check server time — don't bet in last 10 seconds of period
             srv_time = rnd_data.get('serverTime', '')
             try:
                 sec = int(srv_time[-2:]) if srv_time else 0
@@ -367,30 +189,28 @@ def _autobet_loop():
                 time.sleep(3)
                 continue
 
-            # Predict
+            # predict
             history = fetch_recent_history(10)
-            color = predict_color(history)
+            color   = predict_color(history)
 
-            # Martingale amount
+            # martingale
             if settings.get('martingale_on') and martingale_step > 1:
                 amount = base_amount * (2 ** (martingale_step - 1))
             else:
                 amount = base_amount
 
-            # Place bet
+            # ── PLACE BET VIA BROWSER ──────────────────────────────────────
             logging.info(f"Auto-bet: period={period} color={color} amount={amount}")
-            resp = place_bet(lottery_token, period, color, amount)
+            ok, msg = session.place_bet(color, amount)
 
-            code = resp.get('code', -1)
-            if code == 0:
+            if ok:
                 last_period = period
-                logging.info(f"Bet placed OK: {resp}")
-                # Wait for result
+                logging.info(f"Bet placed OK: {msg}")
+
+                # wait for round to finish
                 time.sleep(62)
-                # Refresh balance
-                bal_data = get_balance(main_token)
-                balance = bal_data['total'] if bal_data else 0
-                # Check history for result
+
+                # check result from public history API
                 hist = fetch_recent_history(5)
                 won = False
                 result_color = None
@@ -399,23 +219,30 @@ def _autobet_loop():
                         result_color = h.get('colour', '')
                         won = color.lower() in result_color.lower()
                         break
-                win_int = 1 if won else 0
+
+                win_int    = 1 if won else 0
                 result_str = result_color or 'unknown'
+                balance    = session.get_balance() or 0.0
                 _save_bet_db(period, color, amount, result_str, win_int, balance)
+
                 if won:
                     martingale_step = 1
                 else:
-                    martingale_step = martingale_step + 1 if settings.get('martingale_on') else 1
+                    martingale_step = (martingale_step + 1) if settings.get('martingale_on') else 1
             else:
-                logging.warning(f"Bet failed: code={code} msg={resp.get('msg')}")
+                logging.warning(f"Bet failed: {msg}")
+                # try re-navigating to game page
+                session.navigate_to_game()
                 time.sleep(5)
+
         except Exception as e:
             logging.error(f"Auto-bet loop error: {e}")
             time.sleep(5)
 
     con = get_db()
     con.execute("UPDATE settings SET bot_running=0 WHERE id=1")
-    con.commit(); con.close()
+    con.commit()
+    con.close()
     logging.info("Auto-bet loop stopped")
 
 # ============================================================
@@ -424,58 +251,68 @@ def _autobet_loop():
 
 @app.route('/')
 def index():
-    sess = get_session_db()
-    logged_in = bool(sess.get('token') and sess.get('username'))
-    return render_template('index.html', logged_in=logged_in, username=sess.get('username', ''))
+    session = bb.get_session()
+    return render_template('index.html',
+                           logged_in=session.is_logged_in,
+                           username=session.username or '')
 
 @app.route('/api/login', methods=['POST'])
 def api_login():
-    data = request.json or {}
+    data     = request.json or {}
     username = data.get('username', '').strip()
     password = data.get('password', '').strip()
     if not username or not password:
         return jsonify({"ok": False, "error": "Username and password required"})
-    token, lottery_token, err = do_login(username, password)
-    if not token:
+
+    # save credentials for display / restart purposes
+    con = get_db()
+    con.execute("UPDATE sessions SET username=?,password=? WHERE id=1", (username, password))
+    con.commit()
+    con.close()
+
+    session = bb.get_session()
+    ok, err = session.login(username, password)
+    if not ok:
         return jsonify({"ok": False, "error": err or "Login failed"})
-    expiry = (datetime.now() + timedelta(hours=2)).isoformat()
-    save_session_db(username, password, token, expiry, lottery_token)
-    return jsonify({
-        "ok": True,
-        "username": username,
-        "has_lottery_token": bool(lottery_token)
-    })
+
+    # after login, navigate to game page
+    session.navigate_to_game()
+
+    return jsonify({"ok": True, "username": username})
 
 @app.route('/api/logout', methods=['POST'])
 def api_logout():
+    # stop auto-bet
+    _autobet_stop.set()
     con = get_db()
     con.execute("UPDATE settings SET bot_running=0 WHERE id=1")
-    con.commit(); con.close()
-    _autobet_stop.set()
-    clear_session_db()
+    con.commit()
+    con.close()
+
+    # close browser session
+    bb.get_session().close()
     return jsonify({"ok": True})
 
 @app.route('/api/status')
 def api_status():
-    sess = get_session_db()
-    if not sess.get('token'):
+    session = bb.get_session()
+    if not session.is_logged_in:
         return jsonify({"logged_in": False})
 
     rnd_data = fetch_current_round()
-    history = fetch_recent_history(20)
+    history  = fetch_recent_history(20)
     settings = _get_settings()
 
     current_period = None
-    server_time = None
-    countdown = 60
-    last_results = []
+    countdown      = 60
+    last_results   = []
 
     if rnd_data:
-        nxt = rnd_data.get('next', {})
+        nxt            = rnd_data.get('next', {})
         current_period = nxt.get('issueNumber')
-        server_time = rnd_data.get('serverTime', '')
+        srv_time       = rnd_data.get('serverTime', '')
         try:
-            sec = int(server_time[-2:]) if server_time else 0
+            sec       = int(srv_time[-2:]) if srv_time else 0
             countdown = max(0, 60 - sec)
         except Exception:
             countdown = 60
@@ -483,11 +320,7 @@ def api_status():
     for h in history[:10]:
         colour = (h.get('color') or h.get('colour') or '').lower()
         number = h.get('number', '')
-        if 'violet' in colour and 'red' in colour:
-            result_color = 'violet'
-        elif 'violet' in colour and 'green' in colour:
-            result_color = 'violet'
-        elif 'violet' in colour:
+        if 'violet' in colour:
             result_color = 'violet'
         elif 'green' in colour:
             result_color = 'green'
@@ -498,84 +331,84 @@ def api_status():
         last_results.append({
             "period": h.get('issueNumber', ''),
             "number": number,
-            "color": result_color,
+            "color":  result_color,
         })
 
     prediction = predict_color(history)
 
-    con = get_db()
+    con   = get_db()
     stats = con.execute("SELECT * FROM stats WHERE id=1").fetchone()
-    bets = con.execute("SELECT * FROM bets ORDER BY id DESC LIMIT 20").fetchall()
+    bets  = con.execute("SELECT * FROM bets ORDER BY id DESC LIMIT 20").fetchall()
     con.close()
 
-    stats_dict = dict(stats) if stats else {}
-    bets_list = [dict(b) for b in bets]
-
     return jsonify({
-        "logged_in": True,
-        "username": sess.get('username'),
+        "logged_in":      True,
+        "username":       session.username,
         "current_period": current_period,
-        "countdown": countdown,
-        "prediction": prediction,
-        "last_results": last_results,
-        "stats": stats_dict,
-        "bets": bets_list,
-        "bot_running": bool(settings.get('bot_running')),
+        "countdown":      countdown,
+        "prediction":     prediction,
+        "last_results":   last_results,
+        "stats":          dict(stats) if stats else {},
+        "bets":           [dict(b) for b in bets],
+        "bot_running":    bool(settings.get('bot_running')),
         "settings": {
-            "bet_amount": settings.get('bet_amount', 10),
+            "bet_amount":    settings.get('bet_amount', 10),
             "martingale_on": bool(settings.get('martingale_on')),
-            "max_loss": settings.get('max_loss', 0),
-            "max_win": settings.get('max_win', 0),
+            "max_loss":      settings.get('max_loss', 0),
+            "max_win":       settings.get('max_win', 0),
         }
     })
 
 @app.route('/api/balance')
 def api_balance():
-    main_token, _ = refresh_token_if_needed()
-    if not main_token:
+    session = bb.get_session()
+    if not session.is_logged_in:
         return jsonify({"ok": False, "error": "Not logged in"})
-    bal = get_balance(main_token)
-    if bal:
-        return jsonify({"ok": True, **bal})
-    return jsonify({"ok": False, "error": "Failed to fetch balance"})
+    bal = session.get_balance()
+    if bal is not None:
+        return jsonify({"ok": True, "total": bal, "lottery": bal, "argame": 0})
+    return jsonify({"ok": False, "error": "Could not read balance from page"})
 
 @app.route('/api/bet', methods=['POST'])
 def api_manual_bet():
-    data = request.json or {}
-    color = data.get('color', 'GREEN').upper()
+    data   = request.json or {}
+    color  = data.get('color', 'GREEN').upper()
     amount = float(data.get('amount', 10))
-    main_token, lottery_token = refresh_token_if_needed()
-    if not lottery_token:
-        return jsonify({"ok": False, "error": "Not logged in or no lottery token"})
 
+    session = bb.get_session()
+    if not session.is_logged_in:
+        return jsonify({"ok": False, "error": "Not logged in"})
+
+    # get current period from public API
     rnd_data = fetch_current_round()
-    if not rnd_data:
-        return jsonify({"ok": False, "error": "Could not get current period"})
-    period = rnd_data.get('next', {}).get('issueNumber') or rnd_data.get('current', {}).get('issueNumber')
+    period   = None
+    if rnd_data:
+        period = (rnd_data.get('next', {}).get('issueNumber')
+                  or rnd_data.get('current', {}).get('issueNumber'))
 
-    resp = place_bet(lottery_token, period, color, amount)
-    code = resp.get('code', -1)
-    if code == 0:
+    ok, msg = session.place_bet(color, amount)
+    if ok:
         return jsonify({"ok": True, "period": period, "color": color, "amount": amount})
-    return jsonify({"ok": False, "error": resp.get('msg', 'Bet failed'), "code": code})
+    return jsonify({"ok": False, "error": msg})
 
 @app.route('/api/autobet/start', methods=['POST'])
 def api_autobet_start():
     global _autobet_thread, _autobet_stop
+
+    session = bb.get_session()
+    if not session.is_logged_in:
+        return jsonify({"ok": False, "error": "Not logged in — please login first"})
+
     data = request.json or {}
-    # Save settings
-    con = get_db()
+    con  = get_db()
     con.execute("UPDATE settings SET bet_amount=?,martingale_on=?,max_loss=?,max_win=?,bot_running=1 WHERE id=1", (
         float(data.get('bet_amount', 10)),
         1 if data.get('martingale_on') else 0,
         float(data.get('max_loss', 0)),
         float(data.get('max_win', 0)),
     ))
-    con.commit(); con.close()
-
-    main_token, lottery_token = refresh_token_if_needed()
-    if not lottery_token:
-        return jsonify({"ok": False, "error": "Not logged in or no lottery token"})
+    con.commit()
+    con.close()
 
     _autobet_stop.clear()
     with _autobet_lock:
@@ -587,41 +420,59 @@ def api_autobet_start():
 
 @app.route('/api/autobet/stop', methods=['POST'])
 def api_autobet_stop():
-    global _autobet_stop
     _autobet_stop.set()
     con = get_db()
     con.execute("UPDATE settings SET bot_running=0 WHERE id=1")
-    con.commit(); con.close()
+    con.commit()
+    con.close()
     return jsonify({"ok": True})
 
 @app.route('/api/settings', methods=['POST'])
 def api_settings():
     data = request.json or {}
-    con = get_db()
+    con  = get_db()
     con.execute("UPDATE settings SET bet_amount=?,martingale_on=?,max_loss=?,max_win=? WHERE id=1", (
         float(data.get('bet_amount', 10)),
         1 if data.get('martingale_on') else 0,
         float(data.get('max_loss', 0)),
         float(data.get('max_win', 0)),
     ))
-    con.commit(); con.close()
+    con.commit()
+    con.close()
     return jsonify({"ok": True})
 
 @app.route('/api/history')
 def api_history():
     limit = min(int(request.args.get('limit', 50)), 200)
-    con = get_db()
-    rows = con.execute("SELECT * FROM bets ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    con   = get_db()
+    rows  = con.execute("SELECT * FROM bets ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     con.close()
     return jsonify([dict(r) for r in rows])
 
 @app.route('/api/stats/reset', methods=['POST'])
 def api_stats_reset():
     con = get_db()
-    con.execute("UPDATE stats SET wins=0,losses=0,total=0,today_wins=0,today_losses=0,profit=0,today_profit=0,balance=0,last_reset=date('now') WHERE id=1")
+    con.execute("UPDATE stats SET wins=0,losses=0,total=0,today_wins=0,today_losses=0,"
+                "profit=0,today_profit=0,balance=0,last_reset=date('now') WHERE id=1")
     con.execute("DELETE FROM bets")
-    con.commit(); con.close()
+    con.commit()
+    con.close()
     return jsonify({"ok": True})
+
+@app.route('/api/browser/screenshot')
+def api_screenshot():
+    """Return a base64 screenshot of the current browser page (debug)."""
+    import base64
+    session = bb.get_session()
+    if not session.is_logged_in or not session._page:
+        return jsonify({"ok": False, "error": "No active browser session"})
+    try:
+        with session._lock:
+            png = session._page.screenshot()
+        b64 = base64.b64encode(png).decode()
+        return jsonify({"ok": True, "image": f"data:image/png;base64,{b64}"})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)})
 
 # ============================================================
 # ENTRY POINT

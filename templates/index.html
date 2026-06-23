@@ -30,7 +30,7 @@
         <span class="spinner hidden"></span>
       </button>
     </form>
-    <p class="login-note">Connects to your dkwin9.com account</p>
+    <p class="login-note">Opens a browser session on dkwin9.com and logs in automatically</p>
   </div>
 </div>
 
@@ -222,6 +222,18 @@
         </div>
       </div>
 
+    </div>
+  </div>
+
+  <!-- BROWSER SCREENSHOT (debug) -->
+  <div class="card" style="margin:0 1rem 1rem;max-width:900px;margin-left:auto;margin-right:auto">
+    <div class="card-header">
+      <span>🖥 Browser View</span>
+      <button class="btn btn-sm btn-ghost" id="screenshot-btn">Refresh View</button>
+    </div>
+    <div id="screenshot-wrap" style="text-align:center;padding:.5rem">
+      <img id="screenshot-img" src="" alt="No screenshot yet" style="max-width:100%;border-radius:8px;display:none"/>
+      <div id="screenshot-placeholder" style="color:var(--muted);padding:2rem;font-size:.9rem">Click "Refresh View" to see the live browser state</div>
     </div>
   </div>
 

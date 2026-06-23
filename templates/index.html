@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>WinGo Auto-Bet Dashboard</title>
+<link rel="stylesheet" href="/static/css/style.css"/>
+</head>
+<body>
+
+<!-- LOGIN SCREEN -->
+<div id="login-screen" class="screen">
+  <div class="login-card">
+    <div class="logo">
+      <span class="logo-w">W</span><span class="logo-in">IN</span><span class="logo-go">GO</span>
+      <div class="logo-sub">AUTO-BET DASHBOARD</div>
+    </div>
+    <div id="login-error" class="error-msg hidden"></div>
+    <form id="login-form">
+      <div class="field">
+        <label>Username</label>
+        <input type="text" id="login-username" placeholder="Enter your dkwin9 username" autocomplete="username"/>
+      </div>
+      <div class="field">
+        <label>Password</label>
+        <input type="password" id="login-password" placeholder="Enter your password" autocomplete="current-password"/>
+      </div>
+      <button type="submit" class="btn btn-primary btn-full" id="login-btn">
+        <span class="btn-text">Login</span>
+        <span class="spinner hidden"></span>
+      </button>
+    </form>
+    <p class="login-note">Connects to your dkwin9.com account</p>
+  </div>
+</div>
+
+<!-- MAIN DASHBOARD -->
+<div id="dashboard" class="screen hidden">
+
+  <!-- TOP BAR -->
+  <div class="topbar">
+    <div class="topbar-left">
+      <span class="logo-sm"><span class="logo-w">W</span><span class="logo-in">IN</span><span class="logo-go">GO</span></span>
+    </div>
+    <div class="topbar-center">
+      <span class="username-badge" id="username-display"></span>
+    </div>
+    <div class="topbar-right">
+      <button class="btn btn-sm btn-ghost" id="logout-btn">Logout</button>
+    </div>
+  </div>
+
+  <!-- BALANCE BAR -->
+  <div class="balance-bar">
+    <div class="balance-item">
+      <span class="bal-label">Lottery</span>
+      <span class="bal-value" id="bal-lottery">—</span>
+    </div>
+    <div class="balance-item">
+      <span class="bal-label">AR Game</span>
+      <span class="bal-value" id="bal-argame">—</span>
+    </div>
+    <div class="balance-item">
+      <span class="bal-label">Total</span>
+      <span class="bal-value bal-total" id="bal-total">—</span>
+    </div>
+    <button class="btn btn-sm btn-ghost refresh-bal" id="refresh-bal-btn" title="Refresh balance">↻</button>
+  </div>
+
+  <!-- MAIN GRID -->
+  <div class="main-grid">
+
+    <!-- LEFT: GAME STATUS + AUTOBET -->
+    <div class="col-left">
+
+      <!-- CURRENT ROUND CARD -->
+      <div class="card game-card">
+        <div class="card-header">
+          <span>🎯 Current Round</span>
+          <span class="period-badge" id="period-display">—</span>
+        </div>
+        <div class="countdown-ring">
+          <svg viewBox="0 0 120 120">
+            <circle class="ring-bg" cx="60" cy="60" r="52"/>
+            <circle class="ring-fg" id="countdown-ring" cx="60" cy="60" r="52"/>
+          </svg>
+          <div class="countdown-inner">
+            <div class="countdown-num" id="countdown-num">—</div>
+            <div class="countdown-lbl">seconds</div>
+          </div>
+        </div>
+        <!-- PREDICTION -->
+        <div class="prediction-box" id="prediction-box">
+          <div class="pred-label">AI Prediction</div>
+          <div class="pred-color" id="pred-color">—</div>
+        </div>
+      </div>
+
+      <!-- RECENT RESULTS -->
+      <div class="card">
+        <div class="card-header">📊 Recent Results</div>
+        <div class="results-row" id="results-row"></div>
+      </div>
+
+      <!-- AUTOBET CARD -->
+      <div class="card autobet-card">
+        <div class="card-header">
+          <span>🤖 Auto-Bet</span>
+          <div class="toggle-wrap">
+            <span class="status-dot" id="bot-status-dot"></span>
+            <span id="bot-status-text">Stopped</span>
+          </div>
+        </div>
+
+        <div class="settings-grid">
+          <div class="field">
+            <label>Bet Amount (BDT)</label>
+            <input type="number" id="set-amount" value="10" min="1" step="1"/>
+          </div>
+          <div class="field">
+            <label>Max Loss (0 = unlimited)</label>
+            <input type="number" id="set-maxloss" value="0" min="0" step="1"/>
+          </div>
+          <div class="toggle-row">
+            <label>Martingale Strategy</label>
+            <label class="switch">
+              <input type="checkbox" id="set-martingale"/>
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="toggle-row">
+            <label><small>Double bet on loss, reset on win</small></label>
+          </div>
+        </div>
+
+        <div class="autobet-btns">
+          <button class="btn btn-success btn-full" id="start-autobet-btn">▶ Start Auto-Bet</button>
+          <button class="btn btn-danger btn-full hidden" id="stop-autobet-btn">⏹ Stop Auto-Bet</button>
+        </div>
+      </div>
+
+      <!-- MANUAL BET -->
+      <div class="card manual-card">
+        <div class="card-header">✋ Manual Bet</div>
+        <div class="manual-row">
+          <input type="number" id="manual-amount" value="10" min="1" step="1" placeholder="Amount"/>
+          <button class="btn btn-green" id="bet-green-btn">🟢 GREEN</button>
+          <button class="btn btn-red" id="bet-red-btn">🔴 RED</button>
+        </div>
+        <div id="manual-result" class="bet-result hidden"></div>
+      </div>
+
+    </div>
+
+    <!-- RIGHT: STATS + HISTORY -->
+    <div class="col-right">
+
+      <!-- STATS -->
+      <div class="card stats-card">
+        <div class="card-header">
+          <span>📈 Statistics</span>
+          <button class="btn btn-xs btn-ghost" id="reset-stats-btn">Reset</button>
+        </div>
+        <div class="stats-grid">
+          <div class="stat-item">
+            <div class="stat-val green" id="stat-wins">0</div>
+            <div class="stat-lbl">Wins</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-val red" id="stat-losses">0</div>
+            <div class="stat-lbl">Losses</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-val" id="stat-total">0</div>
+            <div class="stat-lbl">Total</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-val" id="stat-winrate">0%</div>
+            <div class="stat-lbl">Win Rate</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-val" id="stat-profit">0</div>
+            <div class="stat-lbl">Total Profit</div>
+          </div>
+          <div class="stat-item">
+            <div class="stat-val" id="stat-today-profit">0</div>
+            <div class="stat-lbl">Today's P/L</div>
+          </div>
+        </div>
+        <div class="winrate-bar-wrap">
+          <div class="winrate-bar">
+            <div class="winrate-fill" id="winrate-fill"></div>
+          </div>
+          <div class="winrate-labels">
+            <span class="green" id="wr-wins-label">0W</span>
+            <span class="red" id="wr-losses-label">0L</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- BET HISTORY TABLE -->
+      <div class="card history-card">
+        <div class="card-header">
+          <span>🗂 Bet History</span>
+          <span class="history-count" id="history-count">0 bets</span>
+        </div>
+        <div class="table-wrap">
+          <table class="history-table">
+            <thead>
+              <tr>
+                <th>Period</th>
+                <th>Color</th>
+                <th>Amount</th>
+                <th>Result</th>
+                <th>P/L</th>
+                <th>Time</th>
+              </tr>
+            </thead>
+            <tbody id="history-tbody"></tbody>
+          </table>
+          <div id="history-empty" class="empty-state">No bets yet</div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- STATUS BAR -->
+  <div class="statusbar" id="statusbar">
+    <span id="status-msg">Connecting...</span>
+  </div>
+
+</div>
+
+<script src="/static/js/app.js"></script>
+</body>
+</html>

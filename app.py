@@ -575,26 +575,33 @@ def _autobet_loop():
                 # wait for round to finish
                 time.sleep(62)
 
-                # check result from public history API
+                # check result from public history API using number→category (reliable)
                 hist = fetch_recent_history(10)
                 won = False
-                result_color = None
+                result_color = 'unknown'
                 for h in hist:
                     if str(h.get('issueNumber')) == str(period):
-                        result_color = h.get('colour', '')
-                        won = color.lower() in result_color.lower()
+                        try:
+                            actual_cat = get_category(int(h.get('number', -1)))
+                        except Exception:
+                            actual_cat = 'unknown'
+                        result_color = actual_cat
+                        won = (actual_cat == color.lower())
                         break
 
-                win_int    = 1 if won else 0
-                result_str = result_color or 'unknown'
-                balance    = session.get_balance() or 0.0
-                _save_bet_db(period, color, amount, result_str, win_int, balance)
-                logging.info(f"Result: period={period} won={won} balance={balance}")
+                win_int = 1 if won else 0
+                balance = session.get_balance() or 0.0
+                _save_bet_db(period, color, amount, result_color, win_int, balance)
+                logging.info(f"Result: period={period} bet={color.lower()} actual={result_color} won={won} balance={balance}")
 
+                # Martingale: win → reset to base; lose → double (if enabled)
                 if won:
                     martingale_step = 1
                 else:
-                    martingale_step = (martingale_step + 1) if settings.get('martingale_on') else 1
+                    if settings.get('martingale_on'):
+                        martingale_step += 1
+                    else:
+                        martingale_step = 1
 
                 # 5-second pause after result, then re-navigate for next round
                 logging.info("Auto-bet: waiting 5s after result before next bet...")

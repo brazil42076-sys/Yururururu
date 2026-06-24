@@ -109,6 +109,11 @@ def init_db():
             win INTEGER,
             created_at TEXT
         )""")
+    for col, default in [('max_loss', 0), ('max_win', 0)]:
+        try:
+            cur.execute(f"ALTER TABLE settings ADD COLUMN {col} REAL DEFAULT {default}")
+        except Exception:
+            pass
     for tbl in ['stats', 'settings', 'sessions']:
         cur.execute(f"INSERT OR IGNORE INTO {tbl} (id) VALUES (1)")
     cur.execute("UPDATE stats SET last_reset=date('now') WHERE last_reset IS NULL")

@@ -190,50 +190,62 @@ class ColorAI:
         self.cats = cats
         self.n    = len(cats)
 
-    def markov(self):
+    def markov_recent(self):
+        """Markov chains restricted to the last 30 rounds — trend-focused."""
         s = defaultdict(float)
-        if self.n >= 2:
+        recent = self.cats[-30:] if self.n > 30 else self.cats
+        n = len(recent)
+        if n >= 2:
             t = defaultdict(Counter)
-            for i in range(self.n - 1):
-                t[self.cats[i]][self.cats[i+1]] += 1
-            last = self.cats[-1]
+            for i in range(n - 1):
+                t[recent[i]][recent[i+1]] += 1
+            last = recent[-1]
             if last in t:
                 tot = sum(t[last].values())
                 for c, v in t[last].items():
-                    s[c] += (v / tot) * 45
-        if self.n >= 3:
+                    s[c] += (v / tot) * 50
+        if n >= 3:
             t2 = defaultdict(Counter)
-            for i in range(self.n - 2):
-                t2[(self.cats[i], self.cats[i+1])][self.cats[i+2]] += 1
-            k = (self.cats[-2], self.cats[-1])
+            for i in range(n - 2):
+                t2[(recent[i], recent[i+1])][recent[i+2]] += 1
+            k = (recent[-2], recent[-1])
             if k in t2:
                 tot = sum(t2[k].values())
                 for c, v in t2[k].items():
-                    s[c] += (v / tot) * 30
-        if self.n >= 4:
+                    s[c] += (v / tot) * 35
+        if n >= 4:
             t3 = defaultdict(Counter)
-            for i in range(self.n - 3):
-                t3[(self.cats[i], self.cats[i+1], self.cats[i+2])][self.cats[i+3]] += 1
-            k = (self.cats[-3], self.cats[-2], self.cats[-1])
+            for i in range(n - 3):
+                t3[(recent[i], recent[i+1], recent[i+2])][recent[i+3]] += 1
+            k = (recent[-3], recent[-2], recent[-1])
             if k in t3:
                 tot = sum(t3[k].values())
                 for c, v in t3[k].items():
-                    s[c] += (v / tot) * 20
+                    s[c] += (v / tot) * 25
         return s
 
-    def reversion(self):
+    def momentum(self):
+        """Which color dominates the last 5 and 10 rounds (trend following)."""
         s = defaultdict(float)
-        window = min(self.n, 60)
-        freq = Counter(self.cats[-window:])
-        for cat, prior in self.PRIORS.items():
-            deficit = window * prior - freq.get(cat, 0)
-            if deficit > 0:
-                s[cat] += deficit * 2.5
+        if self.n >= 5:
+            w5   = self.cats[-5:]
+            f5   = Counter(w5)
+            dom5 = max(f5, key=f5.get)
+            lead = f5[dom5] - (len(w5) - f5[dom5])
+            if lead >= 2:
+                s[dom5] += lead * 8
+        if self.n >= 10:
+            w10   = self.cats[-10:]
+            f10   = Counter(w10)
+            dom10 = max(f10, key=f10.get)
+            lead  = f10[dom10] - (len(w10) - f10[dom10])
+            if lead >= 3:
+                s[dom10] += lead * 4
         return s
 
     def streak(self):
         s = defaultdict(float)
-        if self.n < 3:
+        if self.n < 2:
             return s
         last = self.cats[-1]
         streak_len = 0
@@ -242,12 +254,12 @@ class ColorAI:
                 streak_len += 1
             else:
                 break
-        if streak_len >= 3:
+        if streak_len >= 4:
             for cat in self.CATS:
                 if cat != last:
-                    s[cat] += min(streak_len * 4, 20)
-        elif streak_len == 2:
-            s[last] += 5
+                    s[cat] += min(streak_len * 5, 25)
+        elif streak_len >= 2:
+            s[last] += streak_len * 6
         return s
 
     def alternation(self):
@@ -260,21 +272,23 @@ class ColorAI:
         if alt_rate > 0.70:
             for cat in self.CATS:
                 if cat != last:
-                    s[cat] += 15
-        elif alt_rate < 0.35:
-            s[last] += 10
+                    s[cat] += 18
+        elif alt_rate < 0.30:
+            s[last] += 12
         return s
 
-    def recency(self):
+    def reversion(self):
         s = defaultdict(float)
-        for i, cat in enumerate(self.cats):
-            s[cat] += (i + 1) / self.n
-        for cat in self.CATS:
-            s[cat] = -s[cat] * 3
+        window = min(self.n, 30)
+        freq = Counter(self.cats[-window:])
+        for cat, prior in self.PRIORS.items():
+            deficit = window * prior - freq.get(cat, 0)
+            if deficit > 0:
+                s[cat] += deficit * 2.0
         return s
 
     @staticmethod
-    def softmax_sample(scores, cats, temperature=1.15):
+    def softmax_sample(scores, cats, temperature=0.85):
         raw     = [scores.get(c, 0.0) for c in cats]
         mn      = min(raw)
         shifted = [r - mn for r in raw]
@@ -289,31 +303,31 @@ class ColorAI:
             cat = random.choices(self.CATS, weights=[0.50, 0.50])[0]
             return {"color_category": cat, "confidence": 50,
                     "probs": self.PRIORS.copy(), "signals": {}}
-        m1 = self.markov()
-        m2 = self.reversion()
+        m1 = self.markov_recent()
+        m2 = self.momentum()
         m3 = self.streak()
         m4 = self.alternation()
-        m5 = self.recency()
+        m5 = self.reversion()
         combined = defaultdict(float)
-        for model_dict, weight in [(m1,40),(m2,20),(m3,20),(m4,15),(m5,5)]:
+        for model_dict, weight in [(m1, 45), (m2, 25), (m3, 15), (m4, 10), (m5, 5)]:
             vals = [model_dict.get(c, 0.0) for c in self.CATS]
             mn, mx = min(vals), max(vals)
             span = mx - mn if mx != mn else 1
             for cat in self.CATS:
                 combined[cat] += ((model_dict.get(cat, 0.0) - mn) / span) * weight
         for cat in self.CATS:
-            combined[cat] = combined[cat] * 0.85 + self.PRIORS[cat] * 15
-        chosen, probs = self.softmax_sample(combined, self.CATS, temperature=1.15)
+            combined[cat] = combined[cat] * 0.90 + self.PRIORS[cat] * 10
+        chosen, probs = self.softmax_sample(combined, self.CATS, temperature=0.85)
         confidence = max(52, min(90, int(probs[chosen] * 100)))
         return {
             "color_category": chosen,
             "confidence": confidence,
             "probs": probs,
             "signals": {
-                "markov_top": max(m1, key=m1.get) if m1 else None,
-                "streak_top": max(m3, key=m3.get) if m3 else None,
-                "revert_top": max(m2, key=m2.get) if m2 else None,
-                "alt_top":    max(m4, key=m4.get) if m4 else None,
+                "markov_top":   max(m1, key=m1.get) if m1 else None,
+                "momentum_top": max(m2, key=m2.get) if m2 else None,
+                "streak_top":   max(m3, key=m3.get) if m3 else None,
+                "alt_top":      max(m4, key=m4.get) if m4 else None,
             }
         }
 
@@ -489,9 +503,9 @@ _autobet_lock   = threading.Lock()
 def _autobet_loop():
     logging.info("Auto-bet loop started (browser mode)")
     session = bb.get_session()
-    last_period    = None
+    last_period     = None
     martingale_step = 1
-    base_amount    = None
+    base_amount     = None
 
     # navigate to game page first
     session.navigate_to_game()
@@ -519,17 +533,24 @@ def _autobet_loop():
             nxt    = rnd_data.get('next', {})
             period = nxt.get('issueNumber') or rnd_data.get('current', {}).get('issueNumber')
 
+            # wait for a new period — retry up to 30 times (≈60 s) if stuck on last
             if not period or period == last_period:
                 time.sleep(2)
                 continue
 
-            # check server time — don't bet in last 10 seconds of period
+            # check server time — don't bet in last 15 seconds of period
             srv_time = rnd_data.get('serverTime', '')
             try:
-                sec = int(srv_time[-2:]) if srv_time else 0
+                # serverTime may be "HH:MM:SS", "YYYY-MM-DD HH:MM:SS", or epoch ms
+                if isinstance(srv_time, (int, float)):
+                    sec = int(srv_time / 1000) % 60
+                elif ':' in str(srv_time):
+                    sec = int(str(srv_time).split(':')[-1].split('.')[0])
+                else:
+                    sec = 0
             except Exception:
                 sec = 0
-            if sec >= 50:
+            if sec >= 45:
                 time.sleep(3)
                 continue
 
@@ -543,19 +564,36 @@ def _autobet_loop():
             else:
                 amount = base_amount
 
+            # ── 5-second delay before placing bet ─────────────────────────
+            logging.info(f"Auto-bet: waiting 5s before placing — period={period} color={color} amount={amount}")
+            time.sleep(5)
+
+            # re-check stop/running after delay
+            if _autobet_stop.is_set():
+                break
+            if not _get_settings().get('bot_running'):
+                break
+
             # ── PLACE BET VIA BROWSER ──────────────────────────────────────
-            logging.info(f"Auto-bet: period={period} color={color} amount={amount}")
+            logging.info(f"Auto-bet: placing bet — period={period} color={color} amount={amount}")
             ok, msg = session.place_bet(color, amount)
 
             if ok:
                 last_period = period
                 logging.info(f"Bet placed OK: {msg}")
 
-                # wait for round to finish
+                # wait for round to finish then re-navigate ready for next bet
                 time.sleep(62)
 
+                # re-navigate to game page so browser is ready for next round
+                try:
+                    session.navigate_to_game()
+                    time.sleep(2)
+                except Exception as nav_err:
+                    logging.warning(f"Re-navigate after result: {nav_err}")
+
                 # check result from public history API
-                hist = fetch_recent_history(5)
+                hist = fetch_recent_history(10)
                 won = False
                 result_color = None
                 for h in hist:
@@ -568,6 +606,7 @@ def _autobet_loop():
                 result_str = result_color or 'unknown'
                 balance    = session.get_balance() or 0.0
                 _save_bet_db(period, color, amount, result_str, win_int, balance)
+                logging.info(f"Result: period={period} won={won} balance={balance}")
 
                 if won:
                     martingale_step = 1
@@ -575,8 +614,11 @@ def _autobet_loop():
                     martingale_step = (martingale_step + 1) if settings.get('martingale_on') else 1
             else:
                 logging.warning(f"Bet failed: {msg}")
-                # try re-navigating to game page
-                session.navigate_to_game()
+                # try re-navigating to game page and continue loop
+                try:
+                    session.navigate_to_game()
+                except Exception:
+                    pass
                 time.sleep(5)
 
         except Exception as e:

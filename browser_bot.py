@@ -367,15 +367,19 @@ class _BrowserThread(threading.Thread):
 
             _dismiss_popups(page, attempts=1)
 
-            # Click Green or Red button (confirmed selectors from live inspection)
+            # Map bet type to page button selector
             if color_up == "GREEN":
                 btn_sel = ".Betting__C-head-green"
             elif color_up == "RED":
                 btn_sel = ".Betting__C-head-red"
             elif color_up == "VIOLET":
                 btn_sel = ".Betting__C-head-violet"
+            elif color_up == "BIG":
+                btn_sel = ".Betting__C-head-big"
+            elif color_up == "SMALL":
+                btn_sel = ".Betting__C-head-small"
             else:
-                return False, f"Unknown color: {color}"
+                return False, f"Unknown bet type: {color}"
 
             log.info(f"Clicking {color_up} button: {btn_sel}")
             try:

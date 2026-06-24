@@ -530,17 +530,14 @@ def _autobet_loop():
             with _prediction_lock:
                 size = _latest_prediction.get("size") or "Big"
 
-            # Map Big/Small → GREEN/RED (game page only has color buttons)
-            color = "GREEN" if size.lower() == "big" else "RED"
-
             # martingale
             if settings.get('martingale_on') and martingale_step > 1:
                 amount = base_amount * (2 ** (martingale_step - 1))
             else:
                 amount = base_amount
 
-            logging.info(f"Auto-bet: placing bet — period={period} size={size} color={color} amount={amount}")
-            ok, msg = session.place_bet(color, amount)
+            logging.info(f"Auto-bet: placing bet — period={period} size={size} amount={amount}")
+            ok, msg = session.place_bet(size.upper(), amount)
 
             if ok:
                 last_period = period
@@ -732,9 +729,7 @@ def api_manual_bet():
         period = (rnd_data.get('next', {}).get('issueNumber')
                   or rnd_data.get('current', {}).get('issueNumber'))
 
-    # Map Big/Small → GREEN/RED (game page only has color buttons)
-    color = "GREEN" if size == "BIG" else "RED"
-    ok, msg = session.place_bet(color, amount)
+    ok, msg = session.place_bet(size, amount)
     if ok:
         return jsonify({"ok": True, "period": period, "size": size, "amount": amount})
     return jsonify({"ok": False, "error": msg})

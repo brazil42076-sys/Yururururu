@@ -275,7 +275,8 @@ class SizeAI:
         exp_s   = [math.exp(v / temperature) for v in shifted]
         total   = sum(exp_s)
         probs   = [e / total for e in exp_s]
-        chosen  = random.choices(cats, weights=probs, k=1)[0]
+        # Always pick the highest-probability outcome — no randomness
+        chosen  = cats[probs.index(max(probs))]
         return chosen, {c: round(probs[i], 4) for i, c in enumerate(cats)}
 
     def predict(self):
@@ -326,7 +327,9 @@ def _ai_predict_from_history(rounds):
             pass
     if not numbers:
         return None
-    cats = [get_size(n) for n in numbers]
+    # rounds come newest-first from the API; reverse so cats are chronological
+    # (oldest → newest), which is what SizeAI expects for correct Markov/streak/recency
+    cats = [get_size(n) for n in reversed(numbers)]
     return SizeAI(cats).predict()
 
 
@@ -568,9 +571,23 @@ def _autobet_loop():
                 time.sleep(3)
                 continue
 
-            # predict — use latest SizeAI signal
-            with _prediction_lock:
-                size = _latest_prediction.get("size") or "Big"
+            # predict — wait until the prediction is for THIS period (max 16s)
+            size = None
+            for _ in range(8):
+                with _prediction_lock:
+                    if _latest_prediction.get("period") == period:
+                        size = _latest_prediction.get("size")
+                        break
+                time.sleep(2)
+            if not size:
+                # prediction never arrived for this period — generate inline
+                rounds_now = fetch_recent_history(100)
+                if rounds_now:
+                    inline = _ai_predict_from_history(rounds_now)
+                    size = inline["size_category"] if inline else "Big"
+                else:
+                    size = "Big"
+            logging.info(f"Auto-bet: prediction for {period} → {size}")
 
             # martingale
             if settings.get('martingale_on') and martingale_step > 1:

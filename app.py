@@ -477,6 +477,46 @@ _autobet_thread = None
 _autobet_stop   = threading.Event()
 _autobet_lock   = threading.Lock()
 
+_AUTOBET_RELOGIN_RETRIES = 3   # attempts before giving up
+
+def _autobet_relogin(session):
+    """
+    Fetch saved credentials from DB and re-login, then navigate back to game.
+    Called when the browser session expires while auto-bet is running.
+    Returns True if re-login succeeded, False otherwise.
+    """
+    con = get_db()
+    row = con.execute("SELECT username, password FROM sessions WHERE id=1").fetchone()
+    con.close()
+
+    if not row or not row['username'] or not row['password']:
+        logging.error("Auto-bet re-login: no saved credentials found — stopping bot")
+        return False
+
+    username = row['username']
+    password = row['password']
+    logging.warning(f"Auto-bet re-login: attempting to log back in as {username}")
+
+    for attempt in range(1, _AUTOBET_RELOGIN_RETRIES + 1):
+        try:
+            ok, err = session.login(username, password)
+            if ok:
+                logging.info(f"Auto-bet re-login: succeeded on attempt {attempt}")
+                try:
+                    session.navigate_to_game()
+                    time.sleep(2)
+                except Exception as nav_err:
+                    logging.warning(f"Auto-bet re-login: game nav after re-login: {nav_err}")
+                return True
+            logging.error(f"Auto-bet re-login: attempt {attempt} failed — {err}")
+        except Exception as e:
+            logging.error(f"Auto-bet re-login: attempt {attempt} exception — {e}")
+        time.sleep(10)
+
+    logging.error("Auto-bet re-login: all attempts exhausted — stopping bot")
+    return False
+
+
 def _autobet_loop():
     logging.info("Auto-bet loop started (browser mode)")
     session = bb.get_session()
@@ -494,8 +534,10 @@ def _autobet_loop():
                 break
 
             if not session.is_logged_in:
-                logging.warning("Auto-bet: browser not logged in, stopping")
-                break
+                logging.warning("Auto-bet: session expired — attempting auto re-login")
+                if not _autobet_relogin(session):
+                    break
+                continue   # restart loop iteration with fresh session
 
             if base_amount is None:
                 base_amount = float(settings.get('bet_amount', 10))
@@ -538,6 +580,15 @@ def _autobet_loop():
 
             logging.info(f"Auto-bet: placing bet — period={period} size={size} amount={amount}")
             ok, msg = session.place_bet(size.upper(), amount)
+
+            # If bet failed due to session expiry, re-login and retry once
+            if not ok and msg and "not logged in" in str(msg).lower():
+                logging.warning("Auto-bet: bet rejected — session expired, re-logging in")
+                if _autobet_relogin(session):
+                    logging.info("Auto-bet: re-login OK, retrying bet for same period")
+                    ok, msg = session.place_bet(size.upper(), amount)
+                else:
+                    break
 
             if ok:
                 last_period = period

@@ -901,19 +901,24 @@ def api_screenshot():
     if not session.is_logged_in or not session._page:
         return jsonify({"ok": False, "error": "No active browser session"})
     try:
-        with session._lock:
-            png = session._page.screenshot()
+        png = session.screenshot_png()
+        if not png:
+            return jsonify({"ok": False, "error": "Screenshot failed"})
         b64 = base64.b64encode(png).decode()
         return jsonify({"ok": True, "image": f"data:image/png;base64,{b64}"})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)})
 
 # ============================================================
-# ENTRY POINT
+# STARTUP — runs whether launched via `python app.py` or gunicorn
 # ============================================================
 
-if __name__ == '__main__':
+def _startup():
     init_db()
     threading.Thread(target=_prediction_thread_loop, daemon=True).start()
+
+_startup()
+
+if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
     app.run(host='0.0.0.0', port=port, debug=False)

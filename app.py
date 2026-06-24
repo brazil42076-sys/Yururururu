@@ -530,8 +530,10 @@ def _autobet_loop():
                 time.sleep(3)
                 continue
 
-            nxt    = rnd_data.get('next', {})
-            period = nxt.get('issueNumber') or rnd_data.get('current', {}).get('issueNumber')
+            # Use current round's issueNumber — that is what the browser bets on.
+            # nxt.issueNumber is the *future* round, which won't be in history for 2+ minutes.
+            period = (rnd_data.get('current') or {}).get('issueNumber') or \
+                     (rnd_data.get('next')    or {}).get('issueNumber')
 
             # wait for a new period — retry up to 30 times (≈60 s) if stuck on last
             if not period or period == last_period:

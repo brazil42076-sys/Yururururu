@@ -2,18 +2,21 @@
 """
 WINGO AUTO-BET WEBSITE
 Flask web dashboard — uses headless Chromium (Playwright) to log into
-dkwin9.com, confirm the disclaimer, and place Red/Green bets directly
+dkwin9.com, confirm the disclaimer, and place Big/Small bets directly
 on the game page.
 """
 
 import re
 import time
 import json
+import math
+import random
 import logging
 import threading
 import sqlite3
 import os
 import requests
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from flask import Flask, render_template, request, jsonify
 
@@ -28,24 +31,18 @@ HISTORY_URL = 'https://draw.ar-lottery01.com/WinGo/WinGo_1M/GetHistoryIssuePage.
 CURRENT_URL = 'https://draw.ar-lottery01.com/WinGo/WinGo_1M.json'
 
 # ============================================================
-# COLOR / CATEGORY MAPS  (matches attached ColorAI bot)
+# BIG / SMALL MAPS
 # ============================================================
-COLOR_MAP = {
-    0:"Red Purple", 1:"Green", 2:"Red",   3:"Green", 4:"Red",
-    5:"Green Purple", 6:"Red", 7:"Green", 8:"Red",   9:"Green"
-}
-CATEGORY_MAP = {
-    0:"red", 1:"green", 2:"red",  3:"green", 4:"red",
-    5:"green", 6:"red", 7:"green", 8:"red",  9:"green"
-}
-PRED_EMOJI = {"red": "🔴", "green": "🟢"}
 
-def get_category(n):
-    return CATEGORY_MAP.get(int(n), "unknown")
+def get_size(n):
+    return "Big" if int(n) >= 5 else "Small"
+
+def get_size_emoji(n):
+    return "🟢" if int(n) >= 5 else "🔴"
 
 # In-memory latest prediction (thread-safe)
-_latest_prediction = {"period": None, "color": None, "confidence": 0,
-                       "prob_red": 50, "prob_green": 50, "time": None}
+_latest_prediction = {"period": None, "size": None, "confidence": 0,
+                       "prob_big": 50, "prob_small": 50, "time": None}
 _prediction_lock   = threading.Lock()
 _last_checked_issue = None
 
@@ -95,7 +92,7 @@ def init_db():
     cur.execute("""
         CREATE TABLE IF NOT EXISTS predictions (
             issue TEXT PRIMARY KEY,
-            color_category TEXT,
+            size_category TEXT,
             confidence INTEGER,
             breakdown TEXT,
             created_at TEXT
@@ -174,78 +171,63 @@ def fetch_recent_history(count=20):
     return []
 
 # ============================================================
-# COLOR AI ENGINE  (ported from attached color_predictor bot)
+# BIG/SMALL AI ENGINE
 # Multi-model ensemble: Markov chains (order 1-3), Frequency
 # reversion, Streak/anti-streak, Alternation rhythm, Recency
 # ============================================================
 
-import math, random, json as _json
-from collections import Counter, defaultdict
-
-class ColorAI:
-    CATS   = ["red", "green"]
-    PRIORS = {"red": 0.50, "green": 0.50}
+class SizeAI:
+    CATS   = ["Small", "Big"]
+    PRIORS = {"Small": 0.50, "Big": 0.50}
 
     def __init__(self, cats):
         self.cats = cats
         self.n    = len(cats)
 
-    def markov_recent(self):
-        """Markov chains restricted to the last 30 rounds — trend-focused."""
+    def markov(self):
         s = defaultdict(float)
-        recent = self.cats[-30:] if self.n > 30 else self.cats
-        n = len(recent)
-        if n >= 2:
+        if self.n >= 2:
             t = defaultdict(Counter)
-            for i in range(n - 1):
-                t[recent[i]][recent[i+1]] += 1
-            last = recent[-1]
+            for i in range(self.n - 1):
+                t[self.cats[i]][self.cats[i+1]] += 1
+            last = self.cats[-1]
             if last in t:
                 tot = sum(t[last].values())
                 for c, v in t[last].items():
-                    s[c] += (v / tot) * 50
-        if n >= 3:
+                    s[c] += (v / tot) * 45
+        if self.n >= 3:
             t2 = defaultdict(Counter)
-            for i in range(n - 2):
-                t2[(recent[i], recent[i+1])][recent[i+2]] += 1
-            k = (recent[-2], recent[-1])
+            for i in range(self.n - 2):
+                t2[(self.cats[i], self.cats[i+1])][self.cats[i+2]] += 1
+            k = (self.cats[-2], self.cats[-1])
             if k in t2:
                 tot = sum(t2[k].values())
                 for c, v in t2[k].items():
-                    s[c] += (v / tot) * 35
-        if n >= 4:
+                    s[c] += (v / tot) * 30
+        if self.n >= 4:
             t3 = defaultdict(Counter)
-            for i in range(n - 3):
-                t3[(recent[i], recent[i+1], recent[i+2])][recent[i+3]] += 1
-            k = (recent[-3], recent[-2], recent[-1])
+            for i in range(self.n - 3):
+                t3[(self.cats[i], self.cats[i+1], self.cats[i+2])][self.cats[i+3]] += 1
+            k = (self.cats[-3], self.cats[-2], self.cats[-1])
             if k in t3:
                 tot = sum(t3[k].values())
                 for c, v in t3[k].items():
-                    s[c] += (v / tot) * 25
+                    s[c] += (v / tot) * 20
         return s
 
-    def momentum(self):
-        """Which color dominates the last 5 and 10 rounds (trend following)."""
+    def reversion(self):
         s = defaultdict(float)
-        if self.n >= 5:
-            w5   = self.cats[-5:]
-            f5   = Counter(w5)
-            dom5 = max(f5, key=f5.get)
-            lead = f5[dom5] - (len(w5) - f5[dom5])
-            if lead >= 2:
-                s[dom5] += lead * 8
-        if self.n >= 10:
-            w10   = self.cats[-10:]
-            f10   = Counter(w10)
-            dom10 = max(f10, key=f10.get)
-            lead  = f10[dom10] - (len(w10) - f10[dom10])
-            if lead >= 3:
-                s[dom10] += lead * 4
+        window = min(self.n, 60)
+        freq = Counter(self.cats[-window:])
+        for cat, prior in self.PRIORS.items():
+            deficit = window * prior - freq.get(cat, 0)
+            if deficit > 0:
+                s[cat] += deficit * 2.5
         return s
 
     def streak(self):
         s = defaultdict(float)
-        if self.n < 2:
+        if self.n < 3:
             return s
         last = self.cats[-1]
         streak_len = 0
@@ -254,12 +236,12 @@ class ColorAI:
                 streak_len += 1
             else:
                 break
-        if streak_len >= 4:
+        if streak_len >= 3:
             for cat in self.CATS:
                 if cat != last:
-                    s[cat] += min(streak_len * 5, 25)
-        elif streak_len >= 2:
-            s[last] += streak_len * 6
+                    s[cat] += min(streak_len * 4, 20)
+        elif streak_len == 2:
+            s[last] += 5
         return s
 
     def alternation(self):
@@ -272,23 +254,21 @@ class ColorAI:
         if alt_rate > 0.70:
             for cat in self.CATS:
                 if cat != last:
-                    s[cat] += 18
-        elif alt_rate < 0.30:
-            s[last] += 12
+                    s[cat] += 15
+        elif alt_rate < 0.35:
+            s[last] += 10
         return s
 
-    def reversion(self):
+    def recency(self):
         s = defaultdict(float)
-        window = min(self.n, 30)
-        freq = Counter(self.cats[-window:])
-        for cat, prior in self.PRIORS.items():
-            deficit = window * prior - freq.get(cat, 0)
-            if deficit > 0:
-                s[cat] += deficit * 2.0
+        for i, cat in enumerate(self.cats):
+            s[cat] += (i + 1) / self.n
+        for cat in self.CATS:
+            s[cat] = -s[cat] * 3
         return s
 
     @staticmethod
-    def softmax_sample(scores, cats, temperature=0.85):
+    def softmax_sample(scores, cats, temperature=1.15):
         raw     = [scores.get(c, 0.0) for c in cats]
         mn      = min(raw)
         shifted = [r - mn for r in raw]
@@ -301,39 +281,43 @@ class ColorAI:
     def predict(self):
         if self.n < 5:
             cat = random.choices(self.CATS, weights=[0.50, 0.50])[0]
-            return {"color_category": cat, "confidence": 50,
+            return {"size_category": cat, "confidence": 50,
                     "probs": self.PRIORS.copy(), "signals": {}}
-        m1 = self.markov_recent()
-        m2 = self.momentum()
+
+        m1 = self.markov()
+        m2 = self.reversion()
         m3 = self.streak()
         m4 = self.alternation()
-        m5 = self.reversion()
+        m5 = self.recency()
+
         combined = defaultdict(float)
-        for model_dict, weight in [(m1, 45), (m2, 25), (m3, 15), (m4, 10), (m5, 5)]:
+        for model_dict, weight in [(m1,40),(m2,20),(m3,20),(m4,15),(m5,5)]:
             vals = [model_dict.get(c, 0.0) for c in self.CATS]
             mn, mx = min(vals), max(vals)
             span = mx - mn if mx != mn else 1
             for cat in self.CATS:
                 combined[cat] += ((model_dict.get(cat, 0.0) - mn) / span) * weight
+
         for cat in self.CATS:
-            combined[cat] = combined[cat] * 0.90 + self.PRIORS[cat] * 10
-        chosen, probs = self.softmax_sample(combined, self.CATS, temperature=0.85)
+            combined[cat] = combined[cat] * 0.85 + self.PRIORS[cat] * 15
+
+        chosen, probs = self.softmax_sample(combined, self.CATS, temperature=1.15)
         confidence = max(52, min(90, int(probs[chosen] * 100)))
+
         return {
-            "color_category": chosen,
+            "size_category": chosen,
             "confidence": confidence,
             "probs": probs,
             "signals": {
-                "markov_top":   max(m1, key=m1.get) if m1 else None,
-                "momentum_top": max(m2, key=m2.get) if m2 else None,
-                "streak_top":   max(m3, key=m3.get) if m3 else None,
-                "alt_top":      max(m4, key=m4.get) if m4 else None,
+                "markov_top":  max(m1, key=m1.get) if m1 else None,
+                "streak_top":  max(m3, key=m3.get) if m3 else None,
+                "revert_top":  max(m2, key=m2.get) if m2 else None,
+                "alt_top":     max(m4, key=m4.get) if m4 else None,
             }
         }
 
 
 def _ai_predict_from_history(rounds):
-    """Run ColorAI on a list of history items from the public API."""
     numbers = []
     for item in rounds:
         try:
@@ -342,18 +326,18 @@ def _ai_predict_from_history(rounds):
             pass
     if not numbers:
         return None
-    cats = [get_category(n) for n in numbers]
-    return ColorAI(cats).predict()
+    cats = [get_size(n) for n in numbers]
+    return SizeAI(cats).predict()
 
 
 # ---- Prediction DB helpers ----
 
-def _pred_db_save(issue, color_cat, confidence, breakdown):
+def _pred_db_save(issue, size_cat, confidence, breakdown):
     try:
         con = get_db()
         con.execute(
-            "INSERT OR REPLACE INTO predictions (issue,color_category,confidence,breakdown,created_at) VALUES (?,?,?,?,?)",
-            (issue, color_cat, confidence, _json.dumps(breakdown), datetime.now().isoformat())
+            "INSERT OR REPLACE INTO predictions (issue,size_category,confidence,breakdown,created_at) VALUES (?,?,?,?,?)",
+            (issue, size_cat, confidence, json.dumps(breakdown), datetime.now().isoformat())
         )
         con.commit()
         con.close()
@@ -366,8 +350,8 @@ def _pred_db_get(issue):
         row = con.execute("SELECT * FROM predictions WHERE issue=?", (issue,)).fetchone()
         con.close()
         if row:
-            return {"issue": row[0], "color_category": row[1], "confidence": row[2],
-                    "breakdown": _json.loads(row[3]) if row[3] else {}}
+            return {"issue": row[0], "size_category": row[1], "confidence": row[2],
+                    "breakdown": json.loads(row[3]) if row[3] else {}}
     except Exception:
         pass
     return None
@@ -382,13 +366,13 @@ def _pred_db_delete(issue):
         logging.error(f"_pred_db_delete: {e}")
 
 def _pred_db_save_result(issue, actual_num, pred):
-    actual_cat = get_category(actual_num)
-    win = 1 if pred["color_category"] == actual_cat else 0
+    actual_cat = get_size(actual_num)
+    win = 1 if pred["size_category"] == actual_cat else 0
     try:
         con = get_db()
         con.execute(
             "INSERT OR REPLACE INTO ai_results (issue,actual_number,actual_category,predicted_category,win,created_at) VALUES (?,?,?,?,?,?)",
-            (issue, actual_num, actual_cat, pred["color_category"], win, datetime.now().isoformat())
+            (issue, actual_num, actual_cat, pred["size_category"], win, datetime.now().isoformat())
         )
         con.commit()
         con.close()
@@ -397,7 +381,6 @@ def _pred_db_save_result(issue, actual_num, pred):
     return win, actual_cat
 
 def get_prediction_stats():
-    """Return prediction accuracy stats from DB."""
     try:
         con = get_db()
         row = con.execute("SELECT COUNT(*),SUM(win) FROM ai_results").fetchone()
@@ -427,13 +410,8 @@ def get_prediction_stats():
 # ---- Background prediction loop ----
 
 def _prediction_thread_loop():
-    """
-    Runs every 8 s — mirrors auto_loop() from the attached ColorAI bot.
-    1. Check if the last round's result is known → record win/loss.
-    2. Generate a fresh prediction for the current live round.
-    """
     global _last_checked_issue
-    logging.info("[AI] Color prediction loop started")
+    logging.info("[AI] Big/Small prediction loop started")
     while True:
         try:
             current = fetch_current_round()
@@ -453,7 +431,7 @@ def _prediction_thread_loop():
                         _pred_db_delete(done_issue)
                         stats = get_prediction_stats()
                         outcome = "WIN" if win else "LOSS"
-                        logging.info(f"[AI-RESULT] {done_issue}: actual={actual_cat} pred={pred['color_category']} → {outcome} | WR={stats['win_rate']}%")
+                        logging.info(f"[AI-RESULT] {done_issue}: actual={actual_cat} pred={pred['size_category']} → {outcome} | WR={stats['win_rate']}%")
                     _last_checked_issue = done_issue
 
                 # --- generate prediction for current live round ---
@@ -462,30 +440,29 @@ def _prediction_thread_loop():
                     if result:
                         _pred_db_save(
                             live_issue,
-                            result["color_category"],
+                            result["size_category"],
                             result["confidence"],
                             {"probs": result["probs"], "signals": result["signals"]}
                         )
                         with _prediction_lock:
                             _latest_prediction["period"]     = live_issue
-                            _latest_prediction["color"]      = result["color_category"].upper()
+                            _latest_prediction["size"]       = result["size_category"]
                             _latest_prediction["confidence"] = result["confidence"]
-                            _latest_prediction["prob_red"]   = int(result["probs"].get("red",   0.5) * 100)
-                            _latest_prediction["prob_green"] = int(result["probs"].get("green", 0.5) * 100)
+                            _latest_prediction["prob_big"]   = int(result["probs"].get("Big",   0.5) * 100)
+                            _latest_prediction["prob_small"] = int(result["probs"].get("Small", 0.5) * 100)
                             _latest_prediction["time"]       = datetime.now().isoformat()
-                        logging.info(f"[AI-PRED] {live_issue}: {result['color_category']} ({result['confidence']}%)")
+                        logging.info(f"[AI-PRED] {live_issue}: {result['size_category']} ({result['confidence']}%)")
                 elif live_issue:
-                    # refresh in-memory from DB if we missed startup
                     saved = _pred_db_get(live_issue)
                     if saved:
                         probs = saved["breakdown"].get("probs", {})
                         with _prediction_lock:
                             if _latest_prediction["period"] != live_issue:
                                 _latest_prediction["period"]     = live_issue
-                                _latest_prediction["color"]      = saved["color_category"].upper()
+                                _latest_prediction["size"]       = saved["size_category"]
                                 _latest_prediction["confidence"] = saved["confidence"]
-                                _latest_prediction["prob_red"]   = int(probs.get("red",   0.5) * 100)
-                                _latest_prediction["prob_green"] = int(probs.get("green", 0.5) * 100)
+                                _latest_prediction["prob_big"]   = int(probs.get("Big",   0.5) * 100)
+                                _latest_prediction["prob_small"] = int(probs.get("Small", 0.5) * 100)
                                 _latest_prediction["time"]       = datetime.now().isoformat()
 
         except Exception as e:
@@ -507,7 +484,6 @@ def _autobet_loop():
     martingale_step = 1
     base_amount     = None
 
-    # navigate to game page first
     session.navigate_to_game()
     time.sleep(2)
 
@@ -524,26 +500,20 @@ def _autobet_loop():
             if base_amount is None:
                 base_amount = float(settings.get('bet_amount', 10))
 
-            # get round data from public API (fast, no auth)
             rnd_data = fetch_current_round()
             if not rnd_data:
                 time.sleep(3)
                 continue
 
-            # Use current round's issueNumber — that is what the browser bets on.
-            # nxt.issueNumber is the *future* round, which won't be in history for 2+ minutes.
             period = (rnd_data.get('current') or {}).get('issueNumber') or \
                      (rnd_data.get('next')    or {}).get('issueNumber')
 
-            # wait for a new period — retry up to 30 times (≈60 s) if stuck on last
             if not period or period == last_period:
                 time.sleep(2)
                 continue
 
-            # check server time — don't bet in last 15 seconds of period
             srv_time = rnd_data.get('serverTime', '')
             try:
-                # serverTime may be "HH:MM:SS", "YYYY-MM-DD HH:MM:SS", or epoch ms
                 if isinstance(srv_time, (int, float)):
                     sec = int(srv_time / 1000) % 60
                 elif ':' in str(srv_time):
@@ -556,9 +526,9 @@ def _autobet_loop():
                 time.sleep(3)
                 continue
 
-            # predict — use latest ColorAI signal
+            # predict — use latest SizeAI signal
             with _prediction_lock:
-                color = _latest_prediction.get("color") or "GREEN"
+                size = _latest_prediction.get("size") or "Big"
 
             # martingale
             if settings.get('martingale_on') and martingale_step > 1:
@@ -566,37 +536,33 @@ def _autobet_loop():
             else:
                 amount = base_amount
 
-            # ── PLACE BET VIA BROWSER ──────────────────────────────────────
-            logging.info(f"Auto-bet: placing bet — period={period} color={color} amount={amount}")
-            ok, msg = session.place_bet(color, amount)
+            logging.info(f"Auto-bet: placing bet — period={period} size={size} amount={amount}")
+            ok, msg = session.place_bet(size.upper(), amount)
 
             if ok:
                 last_period = period
                 logging.info(f"Bet placed OK: {msg}")
 
-                # wait for round to finish
                 time.sleep(62)
 
-                # check result from public history API using number→category (reliable)
                 hist = fetch_recent_history(10)
                 won = False
-                result_color = 'unknown'
+                result_size = 'unknown'
                 for h in hist:
                     if str(h.get('issueNumber')) == str(period):
                         try:
-                            actual_cat = get_category(int(h.get('number', -1)))
+                            actual_cat = get_size(int(h.get('number', -1)))
                         except Exception:
                             actual_cat = 'unknown'
-                        result_color = actual_cat
-                        won = (actual_cat == color.lower())
+                        result_size = actual_cat
+                        won = (actual_cat.upper() == size.upper())
                         break
 
                 win_int = 1 if won else 0
                 balance = session.get_balance() or 0.0
-                _save_bet_db(period, color, amount, result_color, win_int, balance)
-                logging.info(f"Result: period={period} bet={color.lower()} actual={result_color} won={won} balance={balance}")
+                _save_bet_db(period, size, amount, result_size, win_int, balance)
+                logging.info(f"Result: period={period} bet={size} actual={result_size} won={won} balance={balance}")
 
-                # Martingale: win → reset to base; lose → double (if enabled)
                 if won:
                     martingale_step = 1
                 else:
@@ -605,7 +571,6 @@ def _autobet_loop():
                     else:
                         martingale_step = 1
 
-                # 5-second pause after result, then re-navigate for next round
                 logging.info("Auto-bet: waiting 5s after result before next bet...")
                 time.sleep(5)
                 try:
@@ -615,7 +580,6 @@ def _autobet_loop():
                     logging.warning(f"Re-navigate after result: {nav_err}")
             else:
                 logging.warning(f"Bet failed: {msg}")
-                # try re-navigating to game page and continue loop
                 try:
                     session.navigate_to_game()
                 except Exception:
@@ -651,7 +615,6 @@ def api_login():
     if not username or not password:
         return jsonify({"ok": False, "error": "Username and password required"})
 
-    # save credentials for display / restart purposes
     con = get_db()
     con.execute("UPDATE sessions SET username=?,password=? WHERE id=1", (username, password))
     con.commit()
@@ -662,21 +625,16 @@ def api_login():
     if not ok:
         return jsonify({"ok": False, "error": err or "Login failed"})
 
-    # after login, navigate to game page
     session.navigate_to_game()
-
     return jsonify({"ok": True, "username": username})
 
 @app.route('/api/logout', methods=['POST'])
 def api_logout():
-    # stop auto-bet
     _autobet_stop.set()
     con = get_db()
     con.execute("UPDATE settings SET bot_running=0 WHERE id=1")
     con.commit()
     con.close()
-
-    # close browser session
     bb.get_session().close()
     return jsonify({"ok": True})
 
@@ -705,20 +663,15 @@ def api_status():
             countdown = 60
 
     for h in history[:10]:
-        colour = (h.get('color') or h.get('colour') or '').lower()
         number = h.get('number', '')
-        if 'violet' in colour:
-            result_color = 'violet'
-        elif 'green' in colour:
-            result_color = 'green'
-        elif 'red' in colour:
-            result_color = 'red'
-        else:
-            result_color = 'green'
+        try:
+            size_cat = get_size(int(number))
+        except Exception:
+            size_cat = 'Small'
         last_results.append({
             "period": h.get('issueNumber', ''),
             "number": number,
-            "color":  result_color,
+            "size":   size_cat,
         })
 
     with _prediction_lock:
@@ -763,23 +716,22 @@ def api_balance():
 @app.route('/api/bet', methods=['POST'])
 def api_manual_bet():
     data   = request.json or {}
-    color  = data.get('color', 'GREEN').upper()
+    size   = data.get('size', 'BIG').upper()
     amount = float(data.get('amount', 10))
 
     session = bb.get_session()
     if not session.is_logged_in:
         return jsonify({"ok": False, "error": "Not logged in"})
 
-    # get current period from public API
     rnd_data = fetch_current_round()
     period   = None
     if rnd_data:
         period = (rnd_data.get('next', {}).get('issueNumber')
                   or rnd_data.get('current', {}).get('issueNumber'))
 
-    ok, msg = session.place_bet(color, amount)
+    ok, msg = session.place_bet(size, amount)
     if ok:
-        return jsonify({"ok": True, "period": period, "color": color, "amount": amount})
+        return jsonify({"ok": True, "period": period, "size": size, "amount": amount})
     return jsonify({"ok": False, "error": msg})
 
 @app.route('/api/autobet/start', methods=['POST'])
@@ -860,7 +812,6 @@ def api_prediction_stats():
 
 @app.route('/api/browser/screenshot')
 def api_screenshot():
-    """Return a base64 screenshot of the current browser page (debug)."""
     import base64
     session = bb.get_session()
     if not session.is_logged_in or not session._page:

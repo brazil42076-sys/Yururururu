@@ -68,10 +68,10 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
 .btn-success:hover { background: var(--green-d); }
 .btn-danger   { background: var(--red); color: #fff; }
 .btn-danger:hover { background: var(--red-d); }
-.btn-green    { background: rgba(34,197,94,.2); border: 1px solid var(--green); color: var(--green); }
-.btn-green:hover { background: rgba(34,197,94,.35); }
-.btn-red      { background: rgba(239,68,68,.2); border: 1px solid var(--red); color: var(--red); }
-.btn-red:hover { background: rgba(239,68,68,.35); }
+.btn-big      { background: rgba(34,197,94,.2); border: 1px solid var(--green); color: var(--green); }
+.btn-big:hover { background: rgba(34,197,94,.35); }
+.btn-small    { background: rgba(239,68,68,.2); border: 1px solid var(--red); color: var(--red); }
+.btn-small:hover { background: rgba(239,68,68,.35); }
 .btn-ghost    { background: transparent; border: 1px solid var(--border); color: var(--muted); }
 .btn-ghost:hover { border-color: var(--text); color: var(--text); }
 .btn-full { width: 100%; justify-content: center; padding: 13px; }
@@ -150,9 +150,9 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
 
 .prediction-box { margin-top: 14px; padding: 12px; background: var(--bg3); border-radius: 10px; }
 .pred-label { font-size: .75rem; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 6px; }
-.pred-color { font-size: 1.6rem; font-weight: 900; text-transform: uppercase; }
-.pred-green { color: var(--green); }
-.pred-red   { color: var(--red); }
+.pred-size  { font-size: 1.6rem; font-weight: 900; text-transform: uppercase; }
+.pred-big   { color: var(--green); }
+.pred-small { color: var(--red); }
 
 /* ---- RESULTS ROW ---- */
 .results-row { display: flex; gap: 6px; flex-wrap: wrap; min-height: 36px; }
@@ -162,9 +162,8 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   font-weight: 700; cursor: default;
   animation: popIn .2s ease;
 }
-.result-dot.green  { background: rgba(34,197,94,.2); border: 2px solid var(--green); color: var(--green); }
-.result-dot.red    { background: rgba(239,68,68,.2);  border: 2px solid var(--red);   color: var(--red); }
-.result-dot.violet { background: rgba(168,85,247,.2); border: 2px solid var(--violet); color: var(--violet); }
+.result-dot.big   { background: rgba(34,197,94,.2);  border: 2px solid var(--green); color: var(--green); }
+.result-dot.small { background: rgba(239,68,68,.2);  border: 2px solid var(--red);   color: var(--red); }
 @keyframes popIn { from { transform: scale(0); opacity: 0; } to { transform: scale(1); opacity: 1; } }
 
 /* ---- AUTOBET CARD ---- */
@@ -235,8 +234,8 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   display: inline-block; padding: 2px 8px; border-radius: 4px;
   font-size: .75rem; font-weight: 700;
 }
-.tag-green  { background: rgba(34,197,94,.2);  color: var(--green); }
-.tag-red    { background: rgba(239,68,68,.2);   color: var(--red); }
+.tag-big    { background: rgba(34,197,94,.2);  color: var(--green); }
+.tag-small  { background: rgba(239,68,68,.2);  color: var(--red); }
 .tag-win    { background: rgba(34,197,94,.15);  color: var(--green); }
 .tag-loss   { background: rgba(239,68,68,.15);  color: var(--red); }
 .empty-state { padding: 30px; text-align: center; color: var(--muted); font-size: .85rem; }
@@ -256,8 +255,8 @@ html, body { height: 100%; background: var(--bg); color: var(--text); font-famil
   display: flex; justify-content: center; gap: 16px;
   font-size: .8rem; margin-top: 5px; font-weight: 500;
 }
-.pred-probs .prob-red   { color: var(--red); }
-.pred-probs .prob-green { color: var(--green); }
+.pred-probs .prob-small { color: var(--red); }
+.pred-probs .prob-big   { color: var(--green); }
 .stat-val.gold { color: var(--gold); }
 .gold { color: var(--gold); }
 .gold-fill { background: var(--gold) !important; }

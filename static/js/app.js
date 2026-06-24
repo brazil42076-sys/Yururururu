@@ -1,5 +1,5 @@
 /* ============================================================
-   WINGO DASHBOARD — Frontend Logic
+   WINGO DASHBOARD — Frontend Logic (Big/Small)
    ============================================================ */
 
 const $ = id => document.getElementById(id);
@@ -106,16 +106,19 @@ async function refreshStatus() {
     $('period-display').textContent = d.current_period ? `#${d.current_period}` : '—';
     updateCountdown(d.countdown || 0);
 
-    // Prediction — from ColorAI engine
+    // Prediction — from SizeAI engine
     const pred = d.prediction || {};
-    const predColor = (pred.color || '').toUpperCase();
-    const predEl = $('pred-color');
-    if (predColor === 'RED' || predColor === 'GREEN') {
-      predEl.textContent = predColor === 'GREEN' ? '🟢 GREEN' : '🔴 RED';
-      predEl.className = 'pred-color ' + (predColor === 'GREEN' ? 'pred-green' : 'pred-red');
+    const predSize = (pred.size || '').toLowerCase();
+    const predEl = $('pred-size');
+    if (predSize === 'big') {
+      predEl.textContent = '🟢 BIG';
+      predEl.className = 'pred-size pred-big';
+    } else if (predSize === 'small') {
+      predEl.textContent = '🔴 SMALL';
+      predEl.className = 'pred-size pred-small';
     } else {
       predEl.textContent = 'Analyzing...';
-      predEl.className = 'pred-color pred-waiting';
+      predEl.className = 'pred-size pred-waiting';
     }
     const confEl = $('pred-confidence');
     if (pred.confidence) {
@@ -124,8 +127,8 @@ async function refreshStatus() {
     } else {
       confEl.textContent = '';
     }
-    $('prob-red-bar').textContent   = `🔴 ${pred.prob_red   ?? '—'}%`;
-    $('prob-green-bar').textContent = `🟢 ${pred.prob_green ?? '—'}%`;
+    $('prob-small-bar').textContent = `🔴 Small ${pred.prob_small ?? '—'}%`;
+    $('prob-big-bar').textContent   = `🟢 Big ${pred.prob_big   ?? '—'}%`;
     const metaEl = $('pred-meta');
     if (pred.period) {
       const t = pred.time ? new Date(pred.time).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'}) : '';
@@ -182,10 +185,11 @@ function renderResults(results) {
   const row = $('results-row');
   row.innerHTML = '';
   results.forEach(r => {
+    const isBig = (r.size || '').toLowerCase() === 'big';
     const dot = document.createElement('div');
-    dot.className = `result-dot ${r.color || 'green'}`;
-    dot.title = `#${r.period} | ${r.color?.toUpperCase()}`;
-    dot.textContent = r.number !== undefined && r.number !== '' ? r.number : r.color?.[0]?.toUpperCase() || '?';
+    dot.className = `result-dot ${isBig ? 'big' : 'small'}`;
+    dot.title = `#${r.period} | ${(r.size || '').toUpperCase()} (${r.number})`;
+    dot.textContent = r.number !== undefined && r.number !== '' ? r.number : (isBig ? 'B' : 'S');
     row.appendChild(dot);
   });
 }
@@ -209,22 +213,22 @@ function updatePredictionStats(ps) {
   const list = $('pred-history-list');
   if (ps.recent && ps.recent.length) {
     list.innerHTML = ps.recent.map(r => {
-      // ai_results fields: issue, actual_number, actual_category, predicted_category, win
-      const predCat = (r.predicted_category || r.predicted_color || '').toLowerCase();
-      const colTag  = predCat === 'red'
-        ? `<span class="tag tag-red">🔴 RED</span>`
-        : `<span class="tag tag-green">🟢 GREEN</span>`;
-      const wonVal  = r.win ?? r.won;
+      const predCat = (r.predicted_category || '').toLowerCase();
+      const isBig = predCat === 'big';
+      const sizeTag = isBig
+        ? `<span class="tag tag-big">🟢 BIG</span>`
+        : `<span class="tag tag-small">🔴 SMALL</span>`;
+      const wonVal = r.win ?? r.won;
       let resultTag = `<span class="tag tag-pending">⏳</span>`;
-      if (wonVal === 1)       resultTag = `<span class="tag tag-win">✅ WIN</span>`;
-      else if (wonVal === 0)  resultTag = `<span class="tag tag-loss">❌ LOSS</span>`;
+      if (wonVal === 1)      resultTag = `<span class="tag tag-win">✅ WIN</span>`;
+      else if (wonVal === 0) resultTag = `<span class="tag tag-loss">❌ LOSS</span>`;
       const periodShort = (r.issue || r.period || '').slice(-6);
-      const actualCat = r.actual_category || r.actual_color || '';
+      const actualCat = r.actual_category || '';
       const actualTag = actualCat
         ? `<span style="color:var(--muted);font-size:.72rem">→${actualCat}</span>` : '';
       return `<div class="pred-row">
         <span style="font-family:monospace;color:var(--muted);font-size:.76rem">#${periodShort}</span>
-        ${colTag}${actualTag}${resultTag}
+        ${sizeTag}${actualTag}${resultTag}
       </div>`;
     }).join('');
   } else {
@@ -269,9 +273,11 @@ function renderHistory(bets) {
   empty.classList.add('hidden');
 
   tbody.innerHTML = bets.map(b => {
-    const colorTag = b.bet_type?.toLowerCase() === 'red'
-      ? `<span class="tag tag-red">🔴 RED</span>`
-      : `<span class="tag tag-green">🟢 GREEN</span>`;
+    const betType = (b.bet_type || '').toLowerCase();
+    const isBig = betType === 'big';
+    const sizeTag = isBig
+      ? `<span class="tag tag-big">🟢 BIG</span>`
+      : `<span class="tag tag-small">🔴 SMALL</span>`;
     const winTag = b.win
       ? `<span class="tag tag-win">WIN</span>`
       : `<span class="tag tag-loss">LOSS</span>`;
@@ -280,7 +286,7 @@ function renderHistory(bets) {
     const periodShort = (b.period || '').slice(-6);
     return `<tr>
       <td style="font-family:monospace;color:var(--muted);font-size:.78rem">#${periodShort}</td>
-      <td>${colorTag}</td>
+      <td>${sizeTag}</td>
       <td>${fmt(b.amount)}</td>
       <td>${winTag}</td>
       <td class="${plClass}" style="font-weight:700">${pl}</td>
@@ -326,26 +332,26 @@ function getSettingsFromForm() {
 }
 
 // ---- Manual Bet ----
-async function manualBet(color) {
+async function manualBet(size) {
   const amount = parseFloat($('manual-amount').value) || 10;
   const result = $('manual-result');
   result.className = 'bet-result info';
-  result.textContent = `Placing ${color} bet for ${fmt(amount)}...`;
+  result.textContent = `Placing ${size} bet for ${fmt(amount)}...`;
   result.classList.remove('hidden');
 
   try {
     const res = await fetch('/api/bet', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({color, amount})
+      body: JSON.stringify({size, amount})
     });
     const d = await res.json();
     if (d.ok) {
       result.className = 'bet-result win';
-      result.textContent = `✅ Bet placed! Period #${(d.period || '').slice(-6)} | ${color} | ${fmt(amount)} BDT`;
+      result.textContent = `✅ Bet placed! Period #${(d.period || '').slice(-6)} | ${size} | ${fmt(amount)} BDT`;
     } else {
       result.className = 'bet-result fail';
-      result.textContent = `❌ ${d.error || 'Bet failed'} (code ${d.code})`;
+      result.textContent = `❌ ${d.error || 'Bet failed'}`;
     }
   } catch(e) {
     result.className = 'bet-result fail';
@@ -354,8 +360,8 @@ async function manualBet(color) {
   setTimeout(() => result.classList.add('hidden'), 6000);
 }
 
-$('bet-green-btn').addEventListener('click', () => manualBet('GREEN'));
-$('bet-red-btn').addEventListener('click',  () => manualBet('RED'));
+$('bet-big-btn').addEventListener('click',   () => manualBet('BIG'));
+$('bet-small-btn').addEventListener('click', () => manualBet('SMALL'));
 
 // ---- Reset Stats ----
 $('reset-stats-btn').addEventListener('click', async () => {
@@ -391,7 +397,6 @@ $('screenshot-btn').addEventListener('click', async () => {
 });
 
 // ---- Init ----
-// If already logged in (server-side session), show dashboard
 (async () => {
   try {
     const res = await fetch('/api/status');

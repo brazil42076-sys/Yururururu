@@ -91,12 +91,12 @@
         </div>
         <!-- PREDICTION -->
         <div class="prediction-box" id="prediction-box">
-          <div class="pred-label">🤖 AI Color Prediction</div>
-          <div class="pred-color" id="pred-color">Analyzing...</div>
+          <div class="pred-label">🤖 AI Big/Small Prediction</div>
+          <div class="pred-size" id="pred-size">Analyzing...</div>
           <div class="pred-confidence" id="pred-confidence"></div>
           <div class="pred-probs" id="pred-probs">
-            <span class="prob-red" id="prob-red-bar">🔴 —%</span>
-            <span class="prob-green" id="prob-green-bar">🟢 —%</span>
+            <span class="prob-small" id="prob-small-bar">🔴 Small —%</span>
+            <span class="prob-big" id="prob-big-bar">🟢 Big —%</span>
           </div>
           <div class="pred-meta" id="pred-meta"></div>
         </div>
@@ -150,8 +150,8 @@
         <div class="card-header">✋ Manual Bet</div>
         <div class="manual-row">
           <input type="number" id="manual-amount" value="10" min="1" step="1" placeholder="Amount"/>
-          <button class="btn btn-green" id="bet-green-btn">🟢 GREEN</button>
-          <button class="btn btn-red" id="bet-red-btn">🔴 RED</button>
+          <button class="btn btn-big" id="bet-big-btn">🟢 BIG</button>
+          <button class="btn btn-small" id="bet-small-btn">🔴 SMALL</button>
         </div>
         <div id="manual-result" class="bet-result hidden"></div>
       </div>
@@ -165,7 +165,7 @@
       <div class="card pred-stats-card">
         <div class="card-header">
           <span>🔮 Prediction Statistics</span>
-          <span class="pred-source-badge">📡 Telegram Channel</span>
+          <span class="pred-source-badge">📡 AI Engine</span>
         </div>
         <div class="stats-grid">
           <div class="stat-item">
@@ -263,7 +263,7 @@
             <thead>
               <tr>
                 <th>Period</th>
-                <th>Color</th>
+                <th>Size</th>
                 <th>Amount</th>
                 <th>Result</th>
                 <th>P/L</th>

@@ -367,39 +367,60 @@ class _BrowserThread(threading.Thread):
 
             _dismiss_popups(page, attempts=1)
 
-            # Map bet type to page button selector
+            # Map bet type to ordered list of selectors to try
             if color_up == "GREEN":
-                btn_sel = ".Betting__C-head-green"
+                candidates = [".Betting__C-head-green"]
             elif color_up == "RED":
-                btn_sel = ".Betting__C-head-red"
+                candidates = [".Betting__C-head-red"]
             elif color_up == "VIOLET":
-                btn_sel = ".Betting__C-head-violet"
+                candidates = [".Betting__C-head-violet"]
             elif color_up == "BIG":
-                btn_sel = ".Betting__C-head-big"
+                # Big/Small buttons sit at the bottom of the betting card
+                candidates = [
+                    "button:has-text('Big')",
+                    ".Betting__C-foot-big",
+                    ".Betting__C-body-big",
+                    "[class*='big' i]:not([class*='game'])",
+                ]
             elif color_up == "SMALL":
-                btn_sel = ".Betting__C-head-small"
+                candidates = [
+                    "button:has-text('Small')",
+                    ".Betting__C-foot-small",
+                    ".Betting__C-body-small",
+                    "[class*='small' i]:not([class*='game'])",
+                ]
             else:
                 return False, f"Unknown bet type: {color}"
 
-            log.info(f"Clicking {color_up} button: {btn_sel}")
-            try:
-                btn = page.locator(btn_sel).first
-                btn.wait_for(state="visible", timeout=8000)
-                btn.click(timeout=5000)
-            except Exception as e:
-                # Save debug screenshot
+            # Try each candidate selector until one is visible and clickable
+            clicked = False
+            last_err = None
+            for btn_sel in candidates:
+                log.info(f"Trying {color_up} selector: {btn_sel}")
+                try:
+                    btn = page.locator(btn_sel).first
+                    btn.wait_for(state="visible", timeout=5000)
+                    btn.click(timeout=4000)
+                    clicked = True
+                    log.info(f"Clicked {color_up} via: {btn_sel}")
+                    break
+                except Exception as e:
+                    last_err = e
+                    log.debug(f"Selector {btn_sel} failed: {e}")
+
+            if not clicked:
+                # Save debug screenshot then re-navigate and retry primary selector
                 try:
                     page.screenshot(path="/tmp/wingo_debug.png")
                 except Exception:
                     pass
-                log.error(f"Color button click failed: {e}")
-                # Re-navigate and try once more
-                log.info("Re-navigating to game and retrying...")
+                log.error(f"All selectors failed for {color_up}. Last error: {last_err}")
+                log.info("Re-navigating to game and retrying with first selector...")
                 page.goto("https://dkwin9.com/#/", wait_until="domcontentloaded", timeout=20000)
                 time.sleep(2)
                 self._on_game_page = _navigate_to_wingo_1min(page)
                 try:
-                    page.locator(btn_sel).first.click(timeout=5000)
+                    page.locator(candidates[0]).first.click(timeout=5000)
                 except Exception as e2:
                     return False, f"Could not click {color_up} button: {e2}"
 

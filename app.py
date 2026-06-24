@@ -653,12 +653,15 @@ def api_status():
     last_results   = []
 
     if rnd_data:
-        nxt            = rnd_data.get('next', {})
-        current_period = nxt.get('issueNumber')
-        srv_time       = rnd_data.get('serverTime', '')
+        current_round  = rnd_data.get('current', {})
+        current_period = current_round.get('issueNumber')
+        end_time_ms    = current_round.get('endTime', 0)
         try:
-            sec       = int(srv_time[-2:]) if srv_time else 0
-            countdown = max(0, 60 - sec)
+            if end_time_ms:
+                remaining = int(end_time_ms / 1000) - int(time.time())
+                countdown = max(0, min(60, remaining))
+            else:
+                countdown = 60
         except Exception:
             countdown = 60
 

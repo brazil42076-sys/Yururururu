@@ -1,0 +1,12 @@
+.git
+.gitignore
+__pycache__
+*.pyc
+*.pyo
+*.db
+zipFile.zip
+.cache
+.config
+.local
+.agents
+attached_assets

@@ -564,16 +564,6 @@ def _autobet_loop():
             else:
                 amount = base_amount
 
-            # ── 5-second delay before placing bet ─────────────────────────
-            logging.info(f"Auto-bet: waiting 5s before placing — period={period} color={color} amount={amount}")
-            time.sleep(5)
-
-            # re-check stop/running after delay
-            if _autobet_stop.is_set():
-                break
-            if not _get_settings().get('bot_running'):
-                break
-
             # ── PLACE BET VIA BROWSER ──────────────────────────────────────
             logging.info(f"Auto-bet: placing bet — period={period} color={color} amount={amount}")
             ok, msg = session.place_bet(color, amount)
@@ -582,15 +572,8 @@ def _autobet_loop():
                 last_period = period
                 logging.info(f"Bet placed OK: {msg}")
 
-                # wait for round to finish then re-navigate ready for next bet
+                # wait for round to finish
                 time.sleep(62)
-
-                # re-navigate to game page so browser is ready for next round
-                try:
-                    session.navigate_to_game()
-                    time.sleep(2)
-                except Exception as nav_err:
-                    logging.warning(f"Re-navigate after result: {nav_err}")
 
                 # check result from public history API
                 hist = fetch_recent_history(10)
@@ -612,6 +595,15 @@ def _autobet_loop():
                     martingale_step = 1
                 else:
                     martingale_step = (martingale_step + 1) if settings.get('martingale_on') else 1
+
+                # 5-second pause after result, then re-navigate for next round
+                logging.info("Auto-bet: waiting 5s after result before next bet...")
+                time.sleep(5)
+                try:
+                    session.navigate_to_game()
+                    time.sleep(2)
+                except Exception as nav_err:
+                    logging.warning(f"Re-navigate after result: {nav_err}")
             else:
                 logging.warning(f"Bet failed: {msg}")
                 # try re-navigating to game page and continue loop

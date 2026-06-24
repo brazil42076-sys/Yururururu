@@ -151,6 +151,9 @@ class _BrowserThread(threading.Thread):
     results/exceptions are returned via per-call result queues.
     """
 
+    AUTO_RELOGIN_INTERVAL = 120   # seconds between session checks
+    AUTO_RELOGIN_RETRIES  = 3     # how many times to retry a failed re-login
+
     def __init__(self):
         super().__init__(daemon=True, name="BrowserThread")
         self._q = queue.Queue()
@@ -160,7 +163,9 @@ class _BrowserThread(threading.Thread):
         self._page = None
         self._logged_in = False
         self._username = None
+        self._password = None          # stored for auto-relogin
         self._on_game_page = False
+        self._relogin_monitor = None   # background monitor thread
         self.start()
 
     # ── internal run loop ──────────────────────────────────────────────────────
@@ -229,102 +234,198 @@ class _BrowserThread(threading.Thread):
         self._page = self._context = self._browser = self._pw = None
         log.info("Browser closed")
 
+    # ── auto-relogin ───────────────────────────────────────────────────────────
+
+    def _is_session_alive(self):
+        """Return True if the browser page still shows an active logged-in session."""
+        try:
+            if not self._page:
+                return False
+            url = self._page.url
+            # If we've been redirected to the login page, session expired
+            if "login" in url.lower():
+                log.info("[AutoRelogin] Detected login page redirect — session expired")
+                return False
+            # Check for a logged-in indicator: wallet balance element
+            alive = self._page.evaluate("""() => {
+                // wallet balance visible → session active
+                if (document.querySelector('.Wallet__C-balance-l1')) return true;
+                // top bar user info
+                if (document.querySelector('.Wallet__C')) return true;
+                // check we're not on the login page itself
+                if (document.querySelector('input[name="userNumber"]')) return false;
+                // default to alive if unsure (avoid false-positive re-logins)
+                return true;
+            }""")
+            return bool(alive)
+        except Exception as e:
+            log.debug(f"[AutoRelogin] Session check error: {e}")
+            return False
+
+    def auto_relogin(self):
+        """
+        Public: immediately check whether the session is alive and,
+        if not, re-login with the stored credentials.
+        Returns (True, None) on success / already-alive,
+                (False, reason) if re-login failed or no creds saved.
+        """
+        if not self._username or not self._password:
+            return False, "No stored credentials — login manually first"
+
+        def _do():
+            if self._is_session_alive():
+                log.info("[AutoRelogin] Session still alive, no action needed")
+                return True, "Session alive"
+            log.warning("[AutoRelogin] Session expired — attempting re-login")
+            self._logged_in = False
+            self._on_game_page = False
+            # Re-use the existing login flow
+            return self._do_login(self._username, self._password)
+
+        try:
+            return self._submit(_do, timeout=120)
+        except Exception as e:
+            log.error(f"[AutoRelogin] auto_relogin error: {e}")
+            return False, str(e)
+
+    def _do_login(self, username, password):
+        """
+        Core login logic (runs inside the browser thread).
+        Extracted so it can be called both from login() and auto_relogin().
+        """
+        self._ensure_browser()
+        page = self._page
+
+        log.info("[AutoRelogin] Navigating to login page")
+        page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
+        time.sleep(3)
+        _dismiss_popups(page, attempts=4)
+        time.sleep(1)
+
+        # Fill phone number
+        un_filled = False
+        for sel in ['input[name="userNumber"]',
+                    'input[placeholder*="phone" i]',
+                    'input[type="text"]']:
+            try:
+                el = page.locator(sel).first
+                el.wait_for(state="attached", timeout=5000)
+                el.fill(str(username), force=True)
+                el.dispatch_event("input")
+                el.dispatch_event("change")
+                un_filled = True
+                break
+            except Exception:
+                pass
+        if not un_filled:
+            return False, "Could not find username field"
+
+        # Fill password
+        pw_filled = False
+        for sel in ['input[type="password"]', 'input[placeholder*="pass" i]']:
+            try:
+                el = page.locator(sel).first
+                el.wait_for(state="attached", timeout=5000)
+                el.fill(str(password), force=True)
+                el.dispatch_event("input")
+                el.dispatch_event("change")
+                pw_filled = True
+                break
+            except Exception:
+                pass
+        if not pw_filled:
+            return False, "Could not find password field"
+        time.sleep(0.5)
+
+        # Click login button
+        login_clicked = False
+        for sel in ['button:has-text("Log in")', 'button:has-text("Login")',
+                    'button[type="submit"]']:
+            try:
+                page.locator(sel).first.click(timeout=5000)
+                login_clicked = True
+                break
+            except Exception:
+                pass
+        if not login_clicked:
+            page.keyboard.press("Enter")
+
+        time.sleep(6)
+        _dismiss_popups(page, attempts=4)
+
+        cur = page.url
+        if "login" in cur.lower():
+            return False, "Re-login failed — still on login page"
+
+        self._logged_in = True
+        self._on_game_page = False
+        log.info(f"[AutoRelogin] Re-logged in as {username}")
+
+        # Navigate back to WinGo game
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except Exception:
+            pass
+        time.sleep(2)
+        self._on_game_page = _navigate_to_wingo_1min(page)
+        return True, None
+
+    def _start_relogin_monitor(self):
+        """Start the background thread that periodically checks session health."""
+        if self._relogin_monitor and self._relogin_monitor.is_alive():
+            return  # already running
+
+        def _monitor():
+            log.info("[AutoRelogin] Monitor thread started — checking every "
+                     f"{self.AUTO_RELOGIN_INTERVAL}s")
+            while self._logged_in or self._username:
+                time.sleep(self.AUTO_RELOGIN_INTERVAL)
+                if not self._username or not self._password:
+                    continue
+                if not self._logged_in:
+                    continue
+                try:
+                    def _check():
+                        return self._is_session_alive()
+
+                    rq = queue.Queue()
+                    self._q.put((_check, rq))
+                    kind, alive = rq.get(timeout=20)
+                    if kind == "ok" and not alive:
+                        log.warning("[AutoRelogin] Monitor detected expired session — re-logging in")
+                        for attempt in range(1, self.AUTO_RELOGIN_RETRIES + 1):
+                            ok, err = self.auto_relogin()
+                            if ok:
+                                log.info(f"[AutoRelogin] Re-login succeeded on attempt {attempt}")
+                                break
+                            log.error(f"[AutoRelogin] Re-login attempt {attempt} failed: {err}")
+                            time.sleep(10)
+                except Exception as e:
+                    log.error(f"[AutoRelogin] Monitor error: {e}")
+            log.info("[AutoRelogin] Monitor thread exiting")
+
+        self._relogin_monitor = threading.Thread(
+            target=_monitor, daemon=True, name="ReloginMonitor"
+        )
+        self._relogin_monitor.start()
+
     # ── public methods (called from Flask threads) ─────────────────────────────
 
     def login(self, username, password):
         def _do():
-            self._ensure_browser()
-            page = self._page
-
-            log.info("Navigating to login page")
-            page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
-            time.sleep(3)
-            _dismiss_popups(page, attempts=4)
-            time.sleep(1)
-
-            # Fill phone number
-            log.info("Filling username...")
-            un_filled = False
-            for sel in ['input[name="userNumber"]',
-                        'input[placeholder*="phone" i]',
-                        'input[type="text"]']:
-                try:
-                    el = page.locator(sel).first
-                    el.wait_for(state="attached", timeout=5000)
-                    el.fill(str(username), force=True)
-                    el.dispatch_event("input")
-                    el.dispatch_event("change")
-                    un_filled = True
-                    log.info(f"Username filled via: {sel}")
-                    break
-                except Exception as e:
-                    log.debug(f"Username sel {sel!r} failed: {e}")
-            if not un_filled:
-                inputs = [(i.get_attribute('name'), i.get_attribute('type'))
-                          for i in page.locator('input').all()]
-                log.error(f"All inputs on page: {inputs}")
-                return False, "Could not find username field"
-
-            # Fill password
-            log.info("Filling password...")
-            pw_filled = False
-            for sel in ['input[type="password"]', 'input[placeholder*="pass" i]']:
-                try:
-                    el = page.locator(sel).first
-                    el.wait_for(state="attached", timeout=5000)
-                    el.fill(str(password), force=True)
-                    el.dispatch_event("input")
-                    el.dispatch_event("change")
-                    pw_filled = True
-                    break
-                except Exception:
-                    pass
-            if not pw_filled:
-                return False, "Could not find password field"
-            time.sleep(0.5)
-
-            # Click login button
-            log.info("Clicking login...")
-            login_clicked = False
-            for sel in ['button:has-text("Log in")', 'button:has-text("Login")',
-                        'button[type="submit"]']:
-                try:
-                    page.locator(sel).first.click(timeout=5000)
-                    login_clicked = True
-                    break
-                except Exception:
-                    pass
-            if not login_clicked:
-                page.keyboard.press("Enter")
-
-            log.info("Waiting for post-login navigation...")
-            time.sleep(6)
-            _dismiss_popups(page, attempts=4)
-
-            cur = page.url
-            log.info(f"Post-login URL: {cur}")
-            if "login" in cur.lower():
-                return False, "Login failed — still on login page"
-
-            self._logged_in = True
-            self._username = username
-            self._on_game_page = False
-            log.info(f"Logged in as {username}")
-
-            # Immediately navigate to WinGo game
-            log.info("Navigating to WinGo 1 Min game...")
-            try:
-                page.wait_for_load_state("networkidle", timeout=10000)
-            except Exception:
-                pass
-            time.sleep(2)
-            self._on_game_page = _navigate_to_wingo_1min(page)
-            log.info(f"Game navigation result: {self._on_game_page}")
-
-            return True, None
+            ok, err = self._do_login(username, password)
+            if ok:
+                self._username = username
+                self._password = password   # store for auto-relogin
+                log.info(f"Logged in as {username}")
+            return ok, err
 
         try:
-            return self._submit(_do, timeout=120)
+            result = self._submit(_do, timeout=120)
+            if result[0]:
+                # Start session monitor after successful login
+                self._start_relogin_monitor()
+            return result
         except Exception as e:
             return False, str(e)
 

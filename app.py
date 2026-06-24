@@ -813,6 +813,19 @@ def api_prediction_stats():
     stats["latest"] = latest
     return jsonify(stats)
 
+@app.route('/api/browser/auto_relogin', methods=['POST'])
+def api_auto_relogin():
+    """
+    Manually trigger auto-relogin check.
+    Checks whether the current browser session is still alive and,
+    if it has expired, automatically logs back in using stored credentials.
+    """
+    session = bb.get_session()
+    ok, err = session.auto_relogin()
+    if ok:
+        return jsonify({"ok": True, "message": "Session active or re-login successful"})
+    return jsonify({"ok": False, "error": err or "Re-login failed"})
+
 @app.route('/api/browser/screenshot')
 def api_screenshot():
     import base64

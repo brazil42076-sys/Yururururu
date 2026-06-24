@@ -7,6 +7,8 @@ const $ = id => document.getElementById(id);
 // ---- State ----
 let isLoggedIn = false;
 let refreshInterval = null;
+let countdownInterval = null;
+let _countdownVal = 0;
 
 // ---- Helpers ----
 function setStatus(msg) { $('status-msg').textContent = msg; }
@@ -59,6 +61,7 @@ $('login-form').addEventListener('submit', async e => {
 $('logout-btn').addEventListener('click', async () => {
   await fetch('/api/logout', {method: 'POST'});
   clearInterval(refreshInterval);
+  clearInterval(countdownInterval);
   isLoggedIn = false;
   $('dashboard').classList.add('hidden');
   $('login-screen').classList.remove('hidden');
@@ -74,6 +77,13 @@ function showDashboard(username) {
   refreshStatus();
   if (refreshInterval) clearInterval(refreshInterval);
   refreshInterval = setInterval(refreshStatus, 3000);
+  if (countdownInterval) clearInterval(countdownInterval);
+  countdownInterval = setInterval(() => {
+    if (_countdownVal > 0) {
+      _countdownVal--;
+      renderCountdown(_countdownVal);
+    }
+  }, 1000);
 }
 
 // ---- Balance ----
@@ -104,7 +114,8 @@ async function refreshStatus() {
 
     // Period + countdown
     $('period-display').textContent = d.current_period ? `#${d.current_period}` : '—';
-    updateCountdown(d.countdown || 0);
+    _countdownVal = d.countdown || 0;
+    renderCountdown(_countdownVal);
 
     // Prediction — from SizeAI engine
     const pred = d.prediction || {};
@@ -171,7 +182,7 @@ async function refreshStatus() {
 
 // ---- Countdown Ring ----
 const RING_CIRC = 326.7;
-function updateCountdown(secs) {
+function renderCountdown(secs) {
   $('countdown-num').textContent = secs;
   const frac = Math.max(0, Math.min(1, secs / 60));
   const offset = RING_CIRC * (1 - frac);
